@@ -109,7 +109,55 @@ pub async fn seed_forms(db: &Surreal<Any>) -> anyhow::Result<()> {
         seed_california(db).await?;
     }
     sync_engine_criteria(db).await?;
-    backfill_catalog(db).await
+    backfill_catalog(db).await?;
+    retire_forms(db).await
+}
+
+/// Forms CAR has permanently withdrawn. Kept out of the compiled
+/// library so fresh databases never get them; [`retire_forms`] takes
+/// them out of existing databases' pickers.
+const RETIRED_FORMS: &[&str] = &["FRR-PA"];
+
+/// Bump when [`RETIRED_FORMS`] grows, so existing databases re-run the
+/// retirement exactly once.
+const RETIRED_FORMS_VERSION: i64 = 1;
+
+/// Deactivate withdrawn forms in the admin-managed form sets (state and
+/// locality libraries), which removes them from "Add an item" and from
+/// new checklists. Deactivated rather than deleted, and only once per
+/// [`RETIRED_FORMS_VERSION`]: an admin who deliberately re-enables one
+/// from Admin → Forms keeps it. Checklist items already on transactions
+/// are never touched, and brokerage-owned custom forms (no `has_form`
+/// edge) are left to their broker.
+async fn retire_forms(db: &Surreal<Any>) -> anyhow::Result<()> {
+    let mut q = db
+        .query("SELECT VALUE value FROM seed_meta WHERE key = 'retired_forms_version' LIMIT 1")
+        .await
+        .context("reading retired_forms_version")?;
+    let stored: Option<i64> = q
+        .take::<Vec<i64>>(0)
+        .ok()
+        .and_then(|v| v.into_iter().next());
+    if stored.unwrap_or(0) >= RETIRED_FORMS_VERSION {
+        return Ok(());
+    }
+    let codes: Vec<String> = RETIRED_FORMS.iter().map(|c| c.to_string()).collect();
+    db.query(
+        "UPDATE form SET is_active = false \
+         WHERE string::uppercase(code) IN $codes \
+           AND is_active = true \
+           AND array::len(<-has_form) > 0;\
+         DELETE seed_meta WHERE key = 'retired_forms_version';\
+         CREATE seed_meta SET key = 'retired_forms_version', value = $v;",
+    )
+    .bind(("codes", codes))
+    .bind(("v", RETIRED_FORMS_VERSION))
+    .await
+    .context("retiring withdrawn forms")?
+    .check()
+    .context("retiring withdrawn forms")?;
+    tracing::info!(codes = ?RETIRED_FORMS, "retired withdrawn CAR forms from form sets");
+    Ok(())
 }
 
 /// Find (or create + relate) a group by display name within the set,

@@ -17,8 +17,10 @@ use surrealdb::types::{RecordId, RecordIdKey};
 use crate::config::Config;
 
 pub mod forms;
+mod reposition;
 mod seed;
 mod tier_seed;
+pub use reposition::reposition_added_items;
 pub use seed::seed_forms;
 pub use tier_seed::seed_tiers;
 

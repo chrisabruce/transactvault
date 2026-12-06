@@ -42,19 +42,27 @@ impl CarForm {
     /// already covered. Empty for every non-contract form — the
     /// template only shows the line when this is non-empty.
     pub fn includes(&self) -> &'static str {
+        // Bundles per CAR's 2026 corrections (client list of 2026-12-02).
         match self.code {
-            "RLA" => "Includes AD, MLSA, BCA, PRBS, FHDA, SA & CCPA",
-            "RPA" => "Includes AD, FRR-PA, BIA, PRBS, FHDA, BHIA, WFA & CCPA",
-            "RIPA" => "Includes AD, BIA, PRBS, FHDA, BHIA, WFA & CCPA",
-            "VLL" => "Includes AD, SLVA, MLSA, BCA, PRBS & CCPA",
-            "VLPA" => "Includes AD, FRR-PA, BVLIA, PRBS, FHDA, WFA & CCPA",
-            "CLA" => "Includes AD, MLSA, BCA, PRBS & CCPA",
-            "CPA" => "Includes AD, FRR-PA, BIA, PRBS, FHDA, BHIA, WFA & CCPA",
-            "BLA" => "Includes AD, PRBS & CCPA",
-            "BPA" => "Includes AD, PRBS, FHDA, BHIA, WFA & CCPA",
-            "LL" => "Includes RPOD, RPOA, FHDA & CCPA",
-            "RLMM" => "Includes BBD, TFHD, RCJC, TRPR & FHDA",
+            "RLA" => "Includes AD, MLSA, PRBS-S, DIA, BCA, FHDA, SA & CCPA",
+            "RPA" => "Includes AD, FHDA, BHIA, WFA & BIA",
+            "RIPA" => "Includes AD, FHDA, BHIA, WFA, BIA & RPOA",
+            "CLA" => "Includes AD, MLSA, PRBS-S, BCA, FHDA & CCPA",
+            "CPA" => "Includes AD, BHIA, WFA & BIA",
+            "VLL" => "Includes AD, MLSA, PRBS-S, BCA, FHDA, SVLA & CCPA",
+            "VLPA" => "Includes AD, FHDA, BHIA, WFA & BVLIA",
+            "BLA" => "Includes AD, BDS, PRBS-S & CCPA",
+            "BPA" => "Includes AD & WFA",
+            "LL" => "Includes RPOA, RPOD, RPOI, FHDA & CCPA",
+            "RLMM" => "Includes BBD, TFHD, RCJC, FHDA & TRPR",
+            "RFA" => "Includes RAD",
             "LRA" => "Includes BIRN",
+            // Less common contracts, added from "Add an item".
+            "ABSPA" | "NCPA" => "Includes AD, FHDA, BHIA, WFA & BIA",
+            "NODPA" => "Includes AD, DPL, HENC, FHDA, BHIA, WFA & BIA",
+            "PMA" => "Includes AD, RPOA, RPOD, RPOI, FHDA & CCPA",
+            "RLAN" | "RLASR" => "Includes AD, MLSA, PRBS-S, DIA, BCA, FHDA, SA & CCPA",
+            "RLAS" => "Includes BBD, TFHD, RCJC, FHDA, TRPR & RPOA",
             _ => "",
         }
     }
@@ -437,43 +445,43 @@ pub const LIBRARY: &[CarForm] = &[
     CarForm {
         code: "RPA",
         name: "Residential Purchase Agreement",
-        description: "Includes AD, FRR-PA, BIA, PRBS, FHDA, BHIA, WFA & CCPA",
+        description: "Includes AD, FHDA, BHIA, WFA & BIA",
         allows_multiple: false,
     },
     CarForm {
         code: "RIPA",
         name: "Residential Income Property Purchase Agreement",
-        description: "Includes AD, BIA, PRBS, FHDA, BHIA, WFA & CCPA",
+        description: "Includes AD, FHDA, BHIA, WFA, BIA & RPOA",
         allows_multiple: false,
     },
     CarForm {
         code: "RLA",
         name: "Residential Listing Agreement",
-        description: "Includes AD, MLSA, BCA, PRBS, FHDA, SA & CCPA",
+        description: "Includes AD, MLSA, PRBS-S, DIA, BCA, FHDA, SA & CCPA",
         allows_multiple: false,
     },
     CarForm {
         code: "CPA",
         name: "Commercial Property Purchase Agreement",
-        description: "Includes AD, FRR-PA, BIA, PRBS, FHDA, BHIA, WFA & CCPA",
+        description: "Includes AD, BHIA, WFA & BIA",
         allows_multiple: false,
     },
     CarForm {
         code: "CLA",
         name: "Commercial and Residential Income Listing Agreement",
-        description: "Includes AD, MLSA, BCA, PRBS & CCPA",
+        description: "Includes AD, MLSA, PRBS-S, BCA, FHDA & CCPA",
         allows_multiple: false,
     },
     CarForm {
         code: "VLPA",
         name: "Vacant Land Purchase Agreement",
-        description: "Includes AD, FRR-PA, BVLIA, PRBS, FHDA, WFA & CCPA",
+        description: "Includes AD, FHDA, BHIA, WFA & BVLIA",
         allows_multiple: false,
     },
     CarForm {
         code: "VLL",
         name: "Vacant Land Listing Agreement",
-        description: "Includes AD, SLVA, MLSA, BCA, PRBS & CCPA",
+        description: "Includes AD, MLSA, PRBS-S, BCA, FHDA, SVLA & CCPA",
         allows_multiple: false,
     },
     CarForm {
@@ -491,13 +499,13 @@ pub const LIBRARY: &[CarForm] = &[
     CarForm {
         code: "BPA",
         name: "Business Purchase Agreement",
-        description: "Includes AD, PRBS, FHDA, BHIA, WFA & CCPA",
+        description: "Includes AD & WFA",
         allows_multiple: false,
     },
     CarForm {
         code: "BLA",
         name: "Business Listing Agreement",
-        description: "Includes AD, PRBS & CCPA",
+        description: "Includes AD, BDS, PRBS-S & CCPA",
         allows_multiple: false,
     },
     CarForm {
@@ -508,7 +516,7 @@ pub const LIBRARY: &[CarForm] = &[
     },
     CarForm {
         code: "LL",
-        name: "Residential Listing Agreement (Lease)",
+        name: "Lease Listing Agreement",
         description: "Listing agreement for a rental property",
         allows_multiple: false,
     },
@@ -1513,12 +1521,6 @@ pub const LIBRARY: &[CarForm] = &[
     CarForm {
         code: "FLTN",
         name: "Notice of Right to Receive Foreign Language Translation of Lease / Rental Agreements",
-        description: "",
-        allows_multiple: false,
-    },
-    CarForm {
-        code: "FRR-PA",
-        name: "Federal Reporting Requirement Purchase Addendum",
         description: "",
         allows_multiple: false,
     },
@@ -3071,6 +3073,76 @@ fn special_condition_items(
         .into_iter()
         .map(|code| item(code, contract_group, true))
         .collect()
+}
+
+/// Which contract section a hand-added contract joins. See
+/// [`contract_placement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractAnchor {
+    /// Beside the listing agreement (RLA, VLL, CLA...).
+    Listing,
+    /// Beside the purchase agreement (RPA, VLPA, CPA...).
+    Purchase,
+    /// Beside the lease listing agreement, else the lease itself.
+    Lease,
+    /// Beside the rental agreement (RLMM).
+    Rental,
+}
+
+/// Transaction types + section for contracts that no default checklist
+/// carries but an agent can add from "Add an item" (the client's
+/// "category flags"). When the transaction's type is listed, the form
+/// files under that transaction's own contract section instead of the
+/// catch-all Additional Disclosures. Types not listed keep the
+/// catalog's placement.
+pub struct ContractPlacement {
+    pub types: &'static [TransactionType],
+    pub anchor: ContractAnchor,
+}
+
+pub fn contract_placement(code: &str) -> Option<ContractPlacement> {
+    use TransactionType::*;
+    let (types, anchor): (&'static [TransactionType], ContractAnchor) =
+        match code.to_ascii_uppercase().as_str() {
+            // ABSPA is the Already-Built Subdivision *Purchase*
+            // Agreement; its bundle matches the other purchase
+            // agreements, so it joins the purchase contract.
+            "ABSPA" => (&[Residential, ManufacturedHome], ContractAnchor::Purchase),
+            "NCPA" => (&[Residential, Commercial], ContractAnchor::Purchase),
+            "NODPA" => (
+                &[Residential, Commercial, ManufacturedHome],
+                ContractAnchor::Purchase,
+            ),
+            "RLAN" | "RLASR" => (&[Residential, ManufacturedHome], ContractAnchor::Listing),
+            "PMA" => (&[CommercialLease, RentalLease], ContractAnchor::Lease),
+            "RLAS" => (&[RentalLease], ContractAnchor::Rental),
+            _ => return None,
+        };
+    Some(ContractPlacement { types, anchor })
+}
+
+impl ContractAnchor {
+    /// Main contracts whose section this anchor joins, in preference
+    /// order. The section is read off the checklist item itself, so it
+    /// follows whatever the brokerage's catalog named it.
+    pub fn codes(self) -> &'static [&'static str] {
+        match self {
+            Self::Listing => &["RLA", "MHLA", "VLL", "CLA", "BLA"],
+            Self::Purchase => &["RPA", "RIPA", "MHPA", "VLPA", "CPA", "BPA"],
+            Self::Lease => &["LL", "RLMM"],
+            Self::Rental => &["RLMM"],
+        }
+    }
+
+    /// The section to use when no anchor contract is on the checklist.
+    pub fn fallback_group(self, t: TransactionType, side: SalesSide) -> FormGroup {
+        match self {
+            Self::Listing => contract_group_for(t, SalesSide::Listing),
+            Self::Purchase => contract_group_for(t, SalesSide::Purchase),
+            Self::Lease => contract_group_for(t, side),
+            Self::Rental => FormGroup::RentalContract,
+        }
+    }
 }
 
 /// Pick the per-(type, side) checklist, returning a fresh `Vec` so the

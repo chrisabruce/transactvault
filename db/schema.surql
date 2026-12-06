@@ -393,6 +393,12 @@ DEFINE FIELD OVERWRITE approval_status ON checklist_item TYPE string DEFAULT "pe
     ASSERT $value IN ["pending", "approved", "denied"];
 DEFINE FIELD OVERWRITE reviewed_at     ON checklist_item TYPE option<datetime>;
 DEFINE FIELD OVERWRITE reviewed_by     ON checklist_item TYPE option<record<user>>;
+-- Bypass: a broker or compliance officer marks a placeholder as not
+-- needed on this file (mandatory forms can be excluded under the right
+-- circumstances). A bypassed item counts as complete. Cleared when a
+-- document is uploaded against it.
+DEFINE FIELD OVERWRITE bypassed_at     ON checklist_item TYPE option<datetime>;
+DEFINE FIELD OVERWRITE bypassed_by     ON checklist_item TYPE option<record<user>>;
 DEFINE FIELD OVERWRITE created_at      ON checklist_item TYPE datetime DEFAULT time::now();
 DEFINE FIELD OVERWRITE updated_at      ON checklist_item TYPE datetime DEFAULT time::now() VALUE time::now();
 

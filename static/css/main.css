@@ -1835,6 +1835,18 @@ select:disabled {
 .status-pill.status-approved { background: var(--color-success-soft); color: var(--color-success-ink); }
 .status-pill.status-denied   { background: var(--color-danger-soft);  color: var(--color-danger); }
 .status-pill.status-awaiting { background: var(--color-surface-alt); color: var(--color-muted); font-style: italic; }
+.status-pill.status-bypassed { background: var(--color-line-soft); color: var(--color-muted); }
+
+/* Bypassed: deliberately not needed on this file. Muted rather than
+   green so it never reads as an approved document. */
+.checklist-item.is-bypassed { background: var(--color-surface-alt); }
+.checklist-item.is-bypassed .title { color: var(--color-muted); }
+.btn.small.bypass {
+    background: var(--color-surface);
+    color: var(--color-muted);
+    border: 1px dashed var(--color-line, currentColor);
+}
+.btn.small.bypass:hover { color: var(--color-ink); }
 
 /* Comment threads — both per-item (compact) and per-transaction (panel). */
 .item-comments,

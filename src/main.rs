@@ -93,6 +93,14 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("seeding California form set")?;
 
+    // One-time repair (v0.17.0): hand-added checklist items used to sort
+    // to the top of their category. Runs before the server takes
+    // requests. Never blocks boot: it is safe to re-run, so a failure is
+    // logged and retried on the next start.
+    if let Err(e) = db::reposition_added_items(&db).await {
+        tracing::error!(error = ?e, "repositioning hand-added checklist items failed; will retry next boot");
+    }
+
     let storage = storage::Storage::connect(&config.rustfs)
         .await
         .context("connecting to object storage")?;

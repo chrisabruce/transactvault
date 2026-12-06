@@ -32,6 +32,13 @@ pub async fn list(
     user: CurrentUser,
     axum::extract::Query(q): axum::extract::Query<TeamQuery>,
 ) -> Result<Html<String>, AppError> {
+    // Broker-only, like every action on the page. The nav only offered
+    // the link to brokers, but the page itself had no check, so a
+    // compliance officer reached it from the audit log's "Back to team"
+    // button (and anyone could by typing the URL).
+    if !user.role.is_broker() {
+        return Err(AppError::Forbidden);
+    }
     let page = team_page(&state, &user, InviteOutcome::default()).await?;
     render(&TeamPage {
         settings_flash: settings_flash(q.flash.as_deref()),
@@ -770,7 +777,9 @@ pub async fn audit_log(
     user: CurrentUser,
     axum::extract::Query(filters): axum::extract::Query<AuditFilters>,
 ) -> Result<Response, AppError> {
-    if !user.role.is_broker() && !user.role.can_review() {
+    // Broker-only (client decision 2026-12-06): compliance officers
+    // review transactions, not the brokerage's sign-in and admin log.
+    if !user.role.is_broker() {
         return Err(AppError::Forbidden);
     }
 

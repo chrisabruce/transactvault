@@ -40,20 +40,33 @@ pub async fn create(
     Form(input): Form<NewItemInput>,
 ) -> Result<Redirect, AppError> {
     let tx_id = RecordId::new("transaction", id.as_str());
-    let _ = authorize_transaction(&state, &user, &tx_id).await?;
+    let tx = authorize_transaction(&state, &user, &tx_id).await?;
 
-    // Position = count of existing items, so new items land at the bottom.
-    let mut count_q = state
+    // Existing rows: their codes + sections place the new item, and the
+    // highest position puts it at the bottom of its category. Seeded
+    // items sit at their canonical slot (100s, 400s...), so the old
+    // "position = number of items" landed a new form ABOVE its seeded
+    // neighbours instead of under them.
+    #[derive(serde::Deserialize, SurrealValue)]
+    struct ExistingRow {
+        form_code: Option<String>,
+        group_name: String,
+        group_order: i64,
+        position: i64,
+    }
+    let mut existing_q = state
         .db
-        .query("SELECT count() FROM $t->has_item->checklist_item GROUP ALL")
+        .query(
+            "SELECT form_code, group_name, group_order, position FROM $t->has_item->checklist_item",
+        )
         .bind(("t", tx_id.clone()))
         .await?;
-    #[derive(serde::Deserialize, SurrealValue)]
-    struct CountRow {
-        count: i64,
-    }
-    let count: Option<CountRow> = count_q.take(0)?;
-    let position = count.map(|c| c.count).unwrap_or(0);
+    let existing: Vec<ExistingRow> = existing_q.take(0)?;
+    let position = existing
+        .iter()
+        .map(|r| r.position)
+        .max()
+        .map_or(0, |p| p + 1);
 
     let required = input
         .required
@@ -107,7 +120,7 @@ pub async fn create(
             // infer from the code. `seed_group()` maps to the same
             // (name, order) the seeder used, so a manually-added form
             // buckets with its seeded peers.
-            let (group_name, group_order) = match db_form.as_ref().and_then(|f| f.group()) {
+            let catalog_group = match db_form.as_ref().and_then(|f| f.group()) {
                 Some((name, order)) => (name, order),
                 None => {
                     let g = compiled
@@ -117,31 +130,47 @@ pub async fn create(
                     (n.to_string(), o)
                 }
             };
+            // Contracts no default checklist carries (RLAN, NCPA, PMA...)
+            // join this transaction's own contract section when its type
+            // is one the form is meant for: beside the anchor contract if
+            // it's on the list, else where that contract would sit.
+            let placed = forms::contract_placement(&canonical_code)
+                .filter(|p| p.types.contains(&tx.type_enum()))
+                .map(|p| {
+                    p.anchor
+                        .codes()
+                        .iter()
+                        .find_map(|anchor| {
+                            existing.iter().find(|r| {
+                                r.form_code
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case(anchor))
+                            })
+                        })
+                        .map(|r| (r.group_name.clone(), r.group_order))
+                        .unwrap_or_else(|| {
+                            let side = forms::sales_side(tx.sales_enum());
+                            let (n, o) = p.anchor.fallback_group(tx.type_enum(), side).seed_group();
+                            (n.to_string(), o)
+                        })
+                });
+            let (group_name, group_order) = placed.unwrap_or(catalog_group);
 
             // The picker offers the whole catalog, including forms already
             // on this checklist — so single-instance duplicates must be
             // rejected here. Forms marked `allows_multiple` (addenda,
             // counter offers) are always allowed again.
-            if !allows_multiple {
-                let mut codes_q = state
-                    .db
-                    .query(
-                        "SELECT VALUE form_code FROM $t->has_item->checklist_item \
-                         WHERE form_code != NONE",
-                    )
-                    .bind(("t", tx_id.clone()))
-                    .await?;
-                let existing: Vec<String> = codes_q.take(0).unwrap_or_default();
-                if existing
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&canonical_code))
-                {
-                    return Err(AppError::invalid(format!(
-                        "{} is already on this checklist — find it under its \
-                         category above.",
-                        canonical_code.to_ascii_uppercase()
-                    )));
-                }
+            let already_on_checklist = existing.iter().any(|r| {
+                r.form_code
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&canonical_code))
+            });
+            if !allows_multiple && already_on_checklist {
+                return Err(AppError::invalid(format!(
+                    "{} is already on this checklist — find it under its \
+                     category above.",
+                    canonical_code.to_ascii_uppercase()
+                )));
             }
 
             NewChecklistItem {
@@ -283,6 +312,92 @@ async fn set_approval(
         && !text.trim().is_empty()
     {
         crate::controllers::comments::insert_comment(state, user, item_ref, text).await?;
+    }
+
+    state
+        .events
+        .publish(crate::events::Event::BrokerageMutation(
+            user.brokerage_id.clone(),
+        ));
+
+    let key = crate::db::record_key(&tx_id);
+    Ok(Redirect::to(&format!("/app/transactions/{key}")))
+}
+
+/// POST `/app/checklist/{id}/bypass`: a broker or compliance officer
+/// marks a placeholder as not needed on this file. Even mandatory forms
+/// can be excluded under the right circumstances, and without this the
+/// file could never reach 100%. Only an empty placeholder (nothing
+/// uploaded) can be bypassed; once a document exists it gets reviewed
+/// like any other.
+pub async fn bypass(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(item_id): Path<String>,
+) -> Result<Redirect, AppError> {
+    set_bypass(&state, &user, item_id, true).await
+}
+
+/// POST `/app/checklist/{id}/unbypass`: undo a bypass, putting the
+/// placeholder back to awaiting upload.
+pub async fn unbypass(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(item_id): Path<String>,
+) -> Result<Redirect, AppError> {
+    set_bypass(&state, &user, item_id, false).await
+}
+
+async fn set_bypass(
+    state: &AppState,
+    user: &CurrentUser,
+    item_id: String,
+    bypassed: bool,
+) -> Result<Redirect, AppError> {
+    if !user.role.can_review() {
+        return Err(AppError::Forbidden);
+    }
+    let item_ref = RecordId::new("checklist_item", item_id.as_str());
+
+    let mut response = state
+        .db
+        .query("SELECT VALUE in FROM has_item WHERE out = $c LIMIT 1")
+        .bind(("c", item_ref.clone()))
+        .await?;
+    let txs: Vec<RecordId> = response.take(0)?;
+    let tx_id = txs.into_iter().next().ok_or(AppError::NotFound)?;
+    let _ = authorize_transaction(state, user, &tx_id).await?;
+
+    if bypassed {
+        #[derive(serde::Deserialize, SurrealValue)]
+        struct CountRow {
+            count: i64,
+        }
+        let mut count_q = state
+            .db
+            .query("SELECT count() FROM $c<-for_item<-document GROUP ALL")
+            .bind(("c", item_ref.clone()))
+            .await?;
+        let count: Option<CountRow> = count_q.take(0)?;
+        if count.map(|c| c.count).unwrap_or(0) > 0 {
+            return Err(AppError::invalid(
+                "This item already has a document. Approve or deny it instead of bypassing.",
+            ));
+        }
+        state
+            .db
+            .query("UPDATE $c SET bypassed_at = time::now(), bypassed_by = $u")
+            .bind(("c", item_ref))
+            .bind(("u", user.user_id.clone()))
+            .await?
+            .check()?;
+    } else {
+        state
+            .db
+            .query("UPDATE $c SET bypassed_at = NONE, bypassed_by = NONE")
+            .bind(("c", item_ref))
+            .await?
+            .check()?;
     }
 
     state

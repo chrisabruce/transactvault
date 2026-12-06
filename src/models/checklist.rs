@@ -71,6 +71,12 @@ pub struct ChecklistItem {
     pub approval_status: String,
     pub reviewed_at: Option<DateTime<Utc>>,
     pub reviewed_by: Option<RecordId>,
+    /// Set when a broker / compliance officer bypassed the item (marked
+    /// it not needed on this file). Counts as complete.
+    #[serde(default)]
+    pub bypassed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub bypassed_by: Option<RecordId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -90,6 +96,15 @@ impl ChecklistItem {
 
     pub fn is_denied(&self) -> bool {
         self.status().is_denied()
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.bypassed_at.is_some()
+    }
+
+    /// Counts toward compliance progress: approved, or bypassed.
+    pub fn is_complete(&self) -> bool {
+        self.is_approved() || self.is_bypassed()
     }
 }
 

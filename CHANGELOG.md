@@ -6,6 +6,55 @@ the bottom-right of every page.
 
 ---
 
+## December 2026
+
+### v0.17.0: Bypass, cleaner checklists, and the latest CAR bundles
+
+- **Brokers and compliance officers can now bypass a checklist item.**
+  Some forms, even required ones, don't apply to every file. Each empty
+  placeholder now has a Bypass button in front of "Awaiting upload".
+  A bypassed item counts as complete, so a file can reach 100%, and it
+  shows who bypassed it and when. Undo bypass puts it back. If someone
+  uploads a document to it later, it goes back to normal review.
+
+- **Forms added with "Add an item" go to the bottom of their category.**
+  They used to jump to the top of the list. The less common contracts
+  (RLAN, RLASR, NCPA, NODPA, ABSPA, PMA, RLAS) now also file under the
+  transaction's contract section instead of Additional Disclosures.
+  Forms and custom items already added to existing transactions have
+  been moved down to the bottom of their category too, in the order
+  they were added.
+
+- **Changing the transaction type now gives the right forms.** Switching
+  a file from, say, Rental to Referral now leaves exactly the checklist
+  a brand new Referral would have, in the usual order, and the sales
+  type follows along (a lease reads "Lease (Landlord)", a referral
+  reads "Referral"). Anything that already has documents is kept.
+
+- **Transaction type is set when the file is created.** Agents can no
+  longer change the transaction type or sales type after creating a
+  transaction. Brokers and compliance officers still can, to fix a
+  mistake, until an item has been approved or denied. Special Sales
+  Condition stays open for everyone, so a Short Sale that becomes an
+  REO can be switched at any time.
+
+- **Deleting an upload also removes its "Uploaded v2, replaces v1"
+  note.** Those notes used to stay behind under an empty placeholder.
+
+- **Preview works on phones.** Tapping Preview on a PDF opens it in the
+  phone's own viewer instead of a blank "content is blocked" box.
+
+- **Updated CAR form bundles.** The "Includes..." line under each main
+  contract now matches CAR's latest corrections, and the less common
+  contracts show theirs too. FRR-PA, which CAR has withdrawn, is gone
+  from the forms list (transactions that already have it keep it).
+
+- **Team and Audit are for brokers only.** Compliance officers no longer
+  see the Audit tab, and the Team page can only be opened by brokers.
+
+- **The welcome email points to the Feedback button.** It used to ask
+  new brokers to reply to an address that doesn't accept replies.
+
 ## September 2026
 
 ### v0.16.6: Your plan is recorded on your account

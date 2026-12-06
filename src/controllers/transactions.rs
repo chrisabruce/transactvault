@@ -1022,6 +1022,7 @@ pub async fn create(
         .as_deref()
         .and_then(SalesType::parse)
         .unwrap_or(SalesType::Listing);
+    let sales = normalize_sales_type(tx_type, sales);
     let status = input
         .status
         .as_deref()
@@ -1300,7 +1301,7 @@ pub async fn edit_form(
         ));
     }
 
-    let dropdowns_locked = any_item_reviewed(&state, &tx.id).await?;
+    let type_lock = type_lock_reason(&state, &user, &tx.id).await?;
 
     let header = crate::controllers::common::build_app_header(&state, &user, "transactions").await;
     let tx_key = crate::db::record_key(&tx.id);
@@ -1316,7 +1317,7 @@ pub async fn edit_form(
         types: TransactionType::all().to_vec(),
         conditions: SpecialSalesCondition::all().to_vec(),
         sales_types: SalesType::all().to_vec(),
-        dropdowns_locked,
+        type_lock,
         error: None,
         prefill,
     })
@@ -1331,7 +1332,7 @@ async fn render_update_error(
     message: &str,
     prefill: TransactionFormPrefill,
 ) -> Result<Response, AppError> {
-    let dropdowns_locked = any_item_reviewed(state, &tx.id).await?;
+    let type_lock = type_lock_reason(state, user, &tx.id).await?;
     let header = crate::controllers::common::build_app_header(state, user, "transactions").await;
     let tx_key = crate::db::record_key(&tx.id);
     Ok(render(&TransactionEditPage {
@@ -1345,7 +1346,7 @@ async fn render_update_error(
         types: TransactionType::all().to_vec(),
         conditions: SpecialSalesCondition::all().to_vec(),
         sales_types: SalesType::all().to_vec(),
-        dropdowns_locked,
+        type_lock,
         error: Some(message),
         prefill,
     })?
@@ -1430,6 +1431,7 @@ pub async fn update(
         .as_deref()
         .and_then(SalesType::parse)
         .unwrap_or_else(|| tx.sales_enum());
+    let new_sales = normalize_sales_type(new_type, new_sales);
     let new_status = input
         .status
         .as_deref()
@@ -1438,19 +1440,23 @@ pub async fn update(
 
     let old_type = tx.type_enum();
     let old_condition = tx.condition_enum();
-    let old_sales = tx.sales_enum();
+    // Normalized the same way as the new value, so a legacy row saved
+    // with a mismatched pair (Commercial Lease + "Listing") doesn't read
+    // as "changed" when nobody touched the dropdown.
+    let old_sales = normalize_sales_type(old_type, tx.sales_enum());
 
-    let dropdowns_changed =
-        new_type != old_type || new_condition != old_condition || new_sales != old_sales;
+    let type_changed = new_type != old_type || new_sales != old_sales;
+    let dropdowns_changed = type_changed || new_condition != old_condition;
 
-    // Lock rule: once any checklist item has been approved or denied, the
-    // three special-condition dropdowns are frozen because changing them
-    // would reshape the required-forms set under the reviewer's feet.
-    // Cosmetic fields (address, APN, price, etc.) stay editable.
-    if dropdowns_changed && any_item_reviewed(&state, &tx.id).await? {
-        return Err(AppError::invalid(
-            "Special conditions are locked because at least one checklist item has been approved or denied. Reset those items to pending before changing the transaction type, sales type, or special condition.",
-        ));
+    // Lock rule for transaction type + sales type (they decide which
+    // contracts the checklist carries): agents can never change them
+    // after creation; brokers and compliance officers can, until any
+    // item has been approved or denied. Special Sales Condition stays
+    // editable for everyone, so a Short Sale that becomes an REO can be
+    // switched without recreating the file. Cosmetic fields (address,
+    // APN, price, etc.) are always editable.
+    if type_changed && let Some(reason) = type_lock_reason(&state, &user, &tx.id).await? {
+        return Err(AppError::invalid(reason));
     }
 
     let price_cents = parse_price_cents(input.sales_price.as_deref().unwrap_or(""));
@@ -1512,7 +1518,15 @@ pub async fn update(
         .await?;
 
     if dropdowns_changed {
-        reconcile_checklist(&state, &tx_id, new_type, new_condition, new_sales).await?;
+        reconcile_checklist(
+            &state,
+            &tx_id,
+            &user.brokerage_id,
+            new_type,
+            new_condition,
+            new_sales,
+        )
+        .await?;
     }
 
     state
@@ -1537,7 +1551,7 @@ async fn transaction_fully_approved(state: &AppState, tx_id: &RecordId) -> Resul
         .query(
             "SELECT
                 count() AS total,
-                count(approval_status = 'approved') AS approved
+                count(approval_status = 'approved' OR bypassed_at != NONE) AS approved
              FROM $t->has_item->checklist_item
              GROUP ALL",
         )
@@ -1548,6 +1562,55 @@ async fn transaction_fully_approved(state: &AppState, tx_id: &RecordId) -> Resul
         Some(r) => r.total > 0 && r.total == r.approved,
         None => false,
     })
+}
+
+/// Why Transaction Type / Sales Type can't be changed by this user right
+/// now, or `None` when they can. Agents are locked out from creation
+/// onward; brokers and compliance officers keep the ability to fix a
+/// mis-typed file until a reviewer has approved or denied an item.
+/// Special Sales Condition is never locked (see [`update`]).
+async fn type_lock_reason(
+    state: &AppState,
+    user: &CurrentUser,
+    tx_id: &RecordId,
+) -> Result<Option<&'static str>, AppError> {
+    if !user.role.can_review() {
+        return Ok(Some(
+            "Transaction type and sales type are set when the transaction is created. \
+             Ask your broker or compliance officer if either needs to change.",
+        ));
+    }
+    if any_item_reviewed(state, tx_id).await? {
+        return Ok(Some(
+            "Transaction type and sales type are locked because at least one checklist \
+             item has been approved or denied. Reset those items to pending to change them.",
+        ));
+    }
+    Ok(None)
+}
+
+/// Keep the sales type consistent with the transaction type. Lease
+/// types use the Lease (Landlord / Tenant) sales types and a Referral
+/// is always a Referral, so a file switched from Residential "Listing"
+/// to Commercial Lease reads "Lease (Landlord)" rather than a sale
+/// label. Each mapping preserves the side (listing / purchase / both),
+/// so it never changes which forms the checklist gets.
+pub(crate) fn normalize_sales_type(t: TransactionType, s: SalesType) -> SalesType {
+    match t {
+        TransactionType::Referral => SalesType::Referral,
+        TransactionType::CommercialLease | TransactionType::RentalLease => match s {
+            SalesType::Listing => SalesType::LeaseLandlord,
+            SalesType::Purchase | SalesType::Referral => SalesType::LeaseTenant,
+            SalesType::ListingAndPurchase => SalesType::LeaseTenantAndLandlord,
+            other => other,
+        },
+        _ => match s {
+            SalesType::LeaseLandlord => SalesType::Listing,
+            SalesType::LeaseTenant => SalesType::Purchase,
+            SalesType::LeaseTenantAndLandlord => SalesType::ListingAndPurchase,
+            other => other,
+        },
+    }
 }
 
 /// True when any checklist item on the transaction has been approved or
@@ -1570,58 +1633,148 @@ async fn any_item_reviewed(state: &AppState, tx_id: &RecordId) -> Result<bool, A
     Ok(row.map(|c| c.count > 0).unwrap_or(false))
 }
 
-/// Bring the checklist back in sync with the special-conditions dropdowns
-/// after they've been edited. Three cases per row:
+/// One line the checklist should carry after a type / side / condition
+/// change. Built from the same source as a brand-new transaction (the
+/// brokerage's form catalog), so a switched file ends up with exactly
+/// what a fresh one of the new type would get.
+struct ReconcileTarget {
+    code: String,
+    title: String,
+    group_name: String,
+    group_order: i64,
+    position: i64,
+    required: bool,
+}
+
+/// The checklist a transaction of this shape should carry, from the
+/// brokerage's form sets (state + locality, minus hidden, plus custom)
+/// exactly as [`seed_default_checklist`] resolves it, falling back to
+/// the compiled engine when no set is wired.
+async fn checklist_targets(
+    state: &AppState,
+    brokerage_id: &RecordId,
+    tx_type: TransactionType,
+    cond: SpecialSalesCondition,
+    sales: SalesType,
+) -> Result<Vec<ReconcileTarget>, AppError> {
+    let side = forms::sales_side(sales);
+    let resolved = crate::db::forms::resolve_checklist(
+        &state.db,
+        brokerage_id,
+        tx_type.as_str(),
+        side.as_str(),
+        cond.as_str(),
+    )
+    .await
+    .map_err(|e| AppError::Internal(e.context("resolve checklist")))?;
+
+    if !resolved.is_empty() {
+        return Ok(resolved
+            .into_iter()
+            .map(|f| ReconcileTarget {
+                code: f.code,
+                title: f.name,
+                group_name: f.group_name,
+                group_order: f.group_order,
+                position: f.form_order,
+                required: f.required,
+            })
+            .collect());
+    }
+    Ok(forms::build_default_checklist(tx_type, cond, sales)
+        .into_iter()
+        .map(|d| {
+            let (gname, gorder) = d.group.seed_group();
+            ReconcileTarget {
+                code: d.code.to_string(),
+                title: forms::lookup(d.code)
+                    .map(|f| f.name.to_string())
+                    .unwrap_or_else(|| d.code.to_string()),
+                group_name: gname.to_string(),
+                group_order: gorder,
+                position: forms::canonical_position(d.code) as i64,
+                required: d.required,
+            }
+        })
+        .collect())
+}
+
+/// Bring the checklist back in sync after the type, sales type, or
+/// special condition was edited. Three cases per row:
 ///
-/// 1. Item's `form_code` is still in the new required set → update its
-///    `group_slug` and `required` flag so it reflects the new layout.
-/// 2. Item's `form_code` is no longer required and has no documents
-///    attached → delete the row (and the `has_item` edge).
-/// 3. Item's `form_code` is no longer required *but* has documents
-///    attached → move it to "Additional Disclosures" and clear the
-///    required flag, so the uploaded files survive the recategorization.
+/// 1. Item's form is still on the new checklist → move it to the new
+///    group / position / required flag so it matches a fresh file.
+/// 2. Item's form is no longer on it and has no documents → delete the
+///    row (and its `has_item` edge).
+/// 3. Item's form is no longer on it *but* has documents → move it to
+///    "Additional Disclosures" and clear the required flag, so the
+///    uploaded files survive the recategorization.
 ///
-/// Custom items (`form_code = None`) are left alone. Any form in the new
-/// required set that isn't already on the checklist is added.
+/// Custom items (`form_code = None`) are left alone. Any form on the new
+/// checklist that isn't already there is added at its canonical slot.
+///
+/// The target list comes from the brokerage's form catalog, the same
+/// source a new transaction is seeded from. It used to come from the
+/// compiled engine, which ignored the brokerage's renamed, hidden, and
+/// custom forms and appended new rows to the end of the list, so a
+/// switched file didn't match a fresh one of the same type.
 async fn reconcile_checklist(
     state: &AppState,
     tx_id: &RecordId,
+    brokerage_id: &RecordId,
     tx_type: TransactionType,
     cond: SpecialSalesCondition,
     sales: SalesType,
 ) -> Result<(), AppError> {
-    let defaults = forms::build_default_checklist(tx_type, cond, sales);
-    let defaults_by_code: std::collections::HashMap<&str, &forms::DefaultItem> =
-        defaults.iter().map(|d| (d.code, d)).collect();
-
+    let mut targets = checklist_targets(state, brokerage_id, tx_type, cond, sales).await?;
     let items = load_checklist(state, tx_id).await?;
     let (additional_name, additional_order) = FormGroup::AdditionalDisclosures.seed_group();
 
-    // First pass: update or relocate existing items.
+    // First pass: update or relocate existing items. Each target is
+    // claimed by at most one item: same code in the same group first
+    // (one code can sit in two sections when a locality set adds it),
+    // then same code anywhere.
     for item in &items {
         let Some(code) = item.form_code.as_deref() else {
             continue;
         };
-        match defaults_by_code.get(code) {
+        let claimed = targets
+            .iter()
+            .position(|t| t.code.eq_ignore_ascii_case(code) && t.group_name == item.group_name)
+            .or_else(|| {
+                targets
+                    .iter()
+                    .position(|t| t.code.eq_ignore_ascii_case(code))
+            })
+            .map(|i| targets.swap_remove(i));
+
+        match claimed {
             Some(target) => {
-                let (gname, gorder) = target.group.seed_group();
-                if item.group_name.as_str() != gname || target.required != item.required {
+                if item.group_name != target.group_name
+                    || item.group_order != target.group_order
+                    || item.position != target.position
+                    || item.required != target.required
+                {
                     state
                         .db
-                        .query("UPDATE $i SET group_name = $gn, group_order = $go, required = $r")
+                        .query(
+                            "UPDATE $i SET group_name = $gn, group_order = $go, \
+                             position = $p, required = $r",
+                        )
                         .bind(("i", item.id.clone()))
-                        .bind(("gn", gname.to_string()))
-                        .bind(("go", gorder))
+                        .bind(("gn", target.group_name))
+                        .bind(("go", target.group_order))
+                        .bind(("p", target.position))
                         .bind(("r", target.required))
-                        .await?;
+                        .await?
+                        .check()?;
                 }
             }
             None => {
-                // No longer part of the required set. Preserve any
-                // uploaded documents by relocating the item to the
-                // catch-all group; otherwise drop the row entirely.
-                let has_docs = item_has_documents(state, &item.id).await?;
-                if has_docs {
+                // No longer part of the checklist. Preserve any uploaded
+                // documents by relocating the item to the catch-all
+                // group; otherwise drop the row entirely.
+                if item_has_documents(state, &item.id).await? {
                     if item.group_name.as_str() != additional_name || item.required {
                         state
                             .db
@@ -1631,66 +1784,49 @@ async fn reconcile_checklist(
                             .bind(("i", item.id.clone()))
                             .bind(("gn", additional_name.to_string()))
                             .bind(("go", additional_order))
-                            .await?;
+                            .await?
+                            .check()?;
                     }
                 } else {
                     state
                         .db
                         .query("DELETE has_item WHERE out = $i; DELETE $i;")
                         .bind(("i", item.id.clone()))
-                        .await?;
+                        .await?
+                        .check()?;
                 }
             }
         }
     }
 
-    // Second pass: add any newly-required forms that aren't on the list yet.
-    let existing_codes: std::collections::HashSet<&str> = items
-        .iter()
-        .filter_map(|i| i.form_code.as_deref())
-        .collect();
-
-    let max_position = items.iter().map(|i| i.position).max().unwrap_or(-1);
-    let to_add: Vec<&forms::DefaultItem> = defaults
-        .iter()
-        .filter(|d| !existing_codes.contains(d.code))
-        .collect();
-
-    if !to_add.is_empty() {
-        let create_futures = to_add.iter().enumerate().map(|(i, d)| {
-            let position = max_position + 1 + i as i64;
-            let title = forms::lookup(d.code)
-                .map(|f| f.name.to_string())
-                .unwrap_or_else(|| d.code.to_string());
-            let (gname, gorder) = d.group.seed_group();
-            async move {
-                let new_item: Option<ChecklistItem> = state
-                    .db
-                    .create("checklist_item")
-                    .content(NewChecklistItem {
-                        title,
-                        form_code: Some(d.code.to_string()),
-                        group_name: gname.to_string(),
-                        group_order: gorder,
-                        position,
-                        required: d.required,
-                    })
-                    .await?;
-                let id = new_item.map(|c| c.id).ok_or_else(|| {
-                    AppError::Internal(anyhow::anyhow!("checklist insert returned nothing"))
-                })?;
-                Ok::<RecordId, AppError>(id)
-            }
+    // Second pass: add whatever the new checklist has that wasn't there,
+    // at its canonical position so it sorts where a fresh file has it.
+    if !targets.is_empty() {
+        let create_futures = targets.into_iter().map(|t| async move {
+            let new_item: Option<ChecklistItem> = state
+                .db
+                .create("checklist_item")
+                .content(NewChecklistItem {
+                    title: t.title,
+                    form_code: Some(t.code),
+                    group_name: t.group_name,
+                    group_order: t.group_order,
+                    position: t.position,
+                    required: t.required,
+                })
+                .await?;
+            new_item.map(|c| c.id).ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!("checklist insert returned nothing"))
+            })
         });
         let ids: Vec<RecordId> = futures::future::try_join_all(create_futures).await?;
-        if !ids.is_empty() {
-            state
-                .db
-                .query("FOR $cid IN $items { RELATE $t->has_item->$cid }")
-                .bind(("t", tx_id.clone()))
-                .bind(("items", ids))
-                .await?;
-        }
+        state
+            .db
+            .query("FOR $cid IN $items { RELATE $t->has_item->$cid }")
+            .bind(("t", tx_id.clone()))
+            .bind(("items", ids))
+            .await?
+            .check()?;
     }
 
     Ok(())
@@ -2081,7 +2217,8 @@ async fn build_grouped_checklist(
         let mut seen: std::collections::HashSet<RecordId> = std::collections::HashSet::new();
         items
             .iter()
-            .filter_map(|i| i.reviewed_by.clone())
+            .flat_map(|i| [i.reviewed_by.clone(), i.bypassed_by.clone()])
+            .flatten()
             .filter(|id| seen.insert(id.clone()))
             .collect()
     };
@@ -2104,6 +2241,17 @@ async fn build_grouped_checklist(
     let audit_labels: Vec<String> = items
         .iter()
         .map(|item| match (&item.reviewed_by, item.reviewed_at) {
+            _ if item.is_bypassed() => {
+                let who = item
+                    .bypassed_by
+                    .as_ref()
+                    .and_then(|uid| reviewer_names.get(uid).cloned())
+                    .unwrap_or_else(|| "Someone".into());
+                match item.bypassed_at {
+                    Some(when) => format!("Bypassed by {who} on {}", when.format("%b %-d, %Y")),
+                    None => format!("Bypassed by {who}"),
+                }
+            }
             (Some(uid), Some(when)) => {
                 let who = reviewer_names
                     .get(uid)

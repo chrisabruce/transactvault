@@ -19,11 +19,9 @@
         <p class="alert error" role="alert">{{ msg }}</p>
     {% when None %}{% endmatch %}
 
-    {% if dropdowns_locked %}
-        <p class="alert info" role="status">
-            Special conditions are locked because at least one checklist item has been approved or denied. Reset those items to pending if you need to change the transaction type, sales type, or special condition.
-        </p>
-    {% endif %}
+    {% match type_lock %}{% when Some with (reason) %}
+        <p class="alert info" role="status">{{ reason }}</p>
+    {% when None %}{% endmatch %}
 
     <section class="panel">
         <form method="post" action="/app/transactions/{{ transaction_key }}/edit" class="tx-form">
@@ -86,8 +84,8 @@
                         </select>
                     </label>
                     <label>
-                        <span>Transaction Type{% if dropdowns_locked %} <small class="locked-hint">(locked)</small>{% endif %}</span>
-                        <select name="transaction_type"{% if dropdowns_locked %} disabled{% endif %}>
+                        <span>Transaction Type{% if type_lock.is_some() %} <small class="locked-hint">(locked)</small>{% endif %}</span>
+                        <select name="transaction_type"{% if type_lock.is_some() %} disabled{% endif %}>
                             {% for t in types %}
                                 <option value="{{ t.as_str() }}"{% if t.as_str() == prefill.transaction_type %} selected{% endif %}>{{ t.label() }}</option>
                             {% endfor %}
@@ -96,16 +94,16 @@
                 </div>
                 <div class="form-row">
                     <label>
-                        <span>Sales Type{% if dropdowns_locked %} <small class="locked-hint">(locked)</small>{% endif %}</span>
-                        <select name="sales_type"{% if dropdowns_locked %} disabled{% endif %}>
+                        <span>Sales Type{% if type_lock.is_some() %} <small class="locked-hint">(locked)</small>{% endif %}</span>
+                        <select name="sales_type"{% if type_lock.is_some() %} disabled{% endif %}>
                             {% for s in sales_types %}
                                 <option value="{{ s.as_str() }}"{% if s.as_str() == prefill.sales_type %} selected{% endif %}>{{ s.label() }}</option>
                             {% endfor %}
                         </select>
                     </label>
                     <label>
-                        <span>Special Sales Condition{% if dropdowns_locked %} <small class="locked-hint">(locked)</small>{% endif %}</span>
-                        <select name="special_sales_condition"{% if dropdowns_locked %} disabled{% endif %}>
+                        <span>Special Sales Condition</span>
+                        <select name="special_sales_condition">
                             {% for c in conditions %}
                                 <option value="{{ c.as_str() }}"{% if c.as_str() == prefill.special_sales_condition %} selected{% endif %}>{{ c.label() }}</option>
                             {% endfor %}

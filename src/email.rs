@@ -322,13 +322,14 @@ impl Mailer {
         let html = format!(
             "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;color:#0f172a\">\
                <p>Hi {name},</p>\
-               <p>Welcome to TransactVault — {brokerage} is ready to go.</p>\
+               <p>Welcome to TransactVault. {brokerage} is ready to go.</p>\
                <p>Jump in and create your first transaction:</p>\
                <p><a href=\"{app_url}/app\" \
                      style=\"background:#0f766e;color:#fff;padding:10px 18px;\
                             border-radius:8px;text-decoration:none;display:inline-block\">Open dashboard</a></p>\
-               <p>Need a hand? Just reply to this email.</p>\
-               <p>— The TransactVault team</p>\
+               <p>Need a hand? Sign in and use the Feedback button at the bottom right of any page. \
+                  This address doesn't accept replies.</p>\
+               <p>The TransactVault team</p>\
              </body></html>",
             name = html_escape(name),
             brokerage = html_escape(brokerage),
@@ -336,9 +337,11 @@ impl Mailer {
         );
         let text = format!(
             "Hi {name},\n\n\
-             Welcome to TransactVault — {brokerage} is ready to go.\n\n\
+             Welcome to TransactVault. {brokerage} is ready to go.\n\n\
              Open your dashboard: {app_url}/app\n\n\
-             — The TransactVault team\n",
+             Need a hand? Sign in and use the Feedback button at the bottom right of any \
+             page. This address doesn't accept replies.\n\n\
+             The TransactVault team\n",
         );
         self.send(to, "Welcome to TransactVault", html, text).await;
     }

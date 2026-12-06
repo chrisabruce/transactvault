@@ -88,14 +88,26 @@
 
                         <ul class="checklist" role="list">
                             {% for row in group.items %}
-                                <li class="checklist-item is-{{ row.item.approval_status }}{% if row.item.required %} is-required{% endif %}{% if row.needs_attention(can_review) %} is-attention{% endif %}"{% if !row.item.is_approved() %} data-upload-url="/app/transactions/{{ transaction_key }}/documents" data-item-id="{{ row.item.url_key() }}" data-form-code="{% match row.code() %}{% when Some with (c) %}{{ c }}{% when None %}MISC{% endmatch %}"{% endif %}>
+                                <li class="checklist-item is-{{ row.item.approval_status }}{% if row.item.is_bypassed() %} is-bypassed{% endif %}{% if row.item.required %} is-required{% endif %}{% if row.needs_attention(can_review) %} is-attention{% endif %}"{% if !row.item.is_approved() %} data-upload-url="/app/transactions/{{ transaction_key }}/documents" data-item-id="{{ row.item.url_key() }}" data-form-code="{% match row.code() %}{% when Some with (c) %}{{ c }}{% when None %}MISC{% endmatch %}"{% endif %}>
                                     <header class="checklist-item-head">
                                         <div class="checklist-item-tags">
                                             {% match row.code() %}{% when Some with (c) %}<strong class="form-code">{{ c }}</strong>{% when None %}{% endmatch %}
                                             {% if row.item.required %}<span class="badge required" title="Required for compliance">required</span>{% else %}<span class="badge optional">optional</span>{% endif %}
                                         </div>
                                         <div class="checklist-actions">
-                                            {% if row.documents.is_empty() %}
+                                            {% if row.documents.is_empty() && row.item.is_bypassed() %}
+                                                <span class="status-pill status-bypassed">Bypassed</span>
+                                                {% if can_review %}
+                                                    <form method="post" action="/app/checklist/{{ row.item.url_key() }}/unbypass" class="review-action">
+                                                        <button class="btn ghost small" type="submit" title="Put this item back to awaiting upload">Undo bypass</button>
+                                                    </form>
+                                                {% endif %}
+                                            {% else if row.documents.is_empty() %}
+                                                {% if can_review %}
+                                                    <form method="post" action="/app/checklist/{{ row.item.url_key() }}/bypass" class="review-action">
+                                                        <button class="btn small bypass" type="submit" title="Not needed on this file. Counts as complete.">Bypass</button>
+                                                    </form>
+                                                {% endif %}
                                                 <span class="status-pill status-awaiting">Awaiting upload</span>
                                             {% else if can_review %}
                                                 <form method="post" action="/app/checklist/{{ row.item.url_key() }}/approve" class="review-action">
@@ -141,7 +153,7 @@
                                                 <p class="form-includes">{{ f.includes() }}</p>
                                             {% endif %}
                                         {% when None %}{% endmatch %}
-                                        {% if row.item.is_approved() || row.item.is_denied() %}
+                                        {% if row.item.is_approved() || row.item.is_denied() || row.item.is_bypassed() %}
                                             <p class="audit">{{ row.audit_label }}</p>
                                         {% endif %}
                                         {% if !row.documents.is_empty() %}
@@ -361,9 +373,22 @@
         ));
     }
 
+    // Phones and tablets can't show a PDF inside a frame: Android
+    // Chrome has no in-page PDF viewer and replaces the frame with
+    // "This content is blocked", and iOS shows only the first page.
+    // There, hand the PDF to the browser's own viewer in a new tab.
+    function framedPdfUnsupported() {
+        return navigator.pdfViewerEnabled === false
+            || window.matchMedia('(pointer: coarse)').matches;
+    }
+
     function open(btn) {
         const url = btn.dataset.previewUrl;
         const kind = btn.dataset.previewKind;
+        if (kind === 'pdf' && framedPdfUnsupported()) {
+            window.open(url, '_blank', 'noopener');
+            return;
+        }
         const name = btn.dataset.previewName || 'Preview';
         const mime = btn.dataset.previewType || '';
         title.textContent = name;

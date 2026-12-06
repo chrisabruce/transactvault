@@ -7541,3 +7541,636 @@ fn checkout_description_states_allowance_and_overage() {
     let d = Stripe::checkout_description("Ends in a period.", 40, Some(200));
     assert!(!d.contains(".."), "got: {d}");
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12 site corrections
+// ---------------------------------------------------------------------------
+
+/// A brokerage wired to the seeded California set, with a broker, a
+/// compliance officer, and an agent.
+struct Crew {
+    broker: RecordId,
+    co: RecordId,
+    agent: RecordId,
+}
+
+async fn seeded_crew(app: &TestApp) -> Crew {
+    crate::db::seed_forms(&app.state.db)
+        .await
+        .expect("seed forms");
+    let b = seed_brokerage(&app.state, "Acme").await;
+    crate::db::forms::attach_default_state(&app.state.db, &b)
+        .await
+        .expect("attach state");
+    let broker = seed_user(&app.state, "broker@a").await;
+    let co = seed_user(&app.state, "co@a").await;
+    let agent = seed_user(&app.state, "agent@a").await;
+    join(&app.state, &broker, &b, "broker").await;
+    join(&app.state, &co, &b, "coordinator").await;
+    join(&app.state, &agent, &b, "agent").await;
+    Crew { broker, co, agent }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, SurrealValue)]
+struct ShapeRow {
+    form_code: Option<String>,
+    group_name: String,
+    position: i64,
+    required: bool,
+}
+
+async fn tx_id_by_address(app: &TestApp, address: &str) -> RecordId {
+    let mut q = app
+        .state
+        .db
+        .query("SELECT VALUE id FROM transaction WHERE property_address = $a LIMIT 1")
+        .bind(("a", address.to_string()))
+        .await
+        .expect("find tx");
+    let ids: Vec<RecordId> = q.take(0).expect("ids");
+    ids.into_iter().next().expect("tx exists")
+}
+
+async fn checklist_shape(app: &TestApp, tx: &RecordId) -> Vec<ShapeRow> {
+    let mut q = app
+        .state
+        .db
+        .query("SELECT form_code, group_name, position, required FROM $t->has_item->checklist_item")
+        .bind(("t", tx.clone()))
+        .await
+        .expect("load checklist");
+    let mut rows: Vec<ShapeRow> = q.take(0).expect("rows");
+    rows.sort();
+    rows
+}
+
+async fn create_tx(app: &TestApp, user: &RecordId, address: &str, shape: &str) -> RecordId {
+    let body = format!(
+        "property_address={}&status=active&{shape}",
+        address.replace(' ', "+")
+    );
+    let (status, _) = authed_post(app, user, "/app/transactions", &body).await;
+    assert!(
+        status.is_redirection(),
+        "create should redirect, got {status}"
+    );
+    tx_id_by_address(app, address).await
+}
+
+/// Switching type / sales type through Edit details leaves exactly the
+/// checklist a fresh transaction of the new shape gets: same forms, same
+/// sections, same order. (It used to rebuild from the compiled engine,
+/// append new rows at the end, and ignore the brokerage's catalog.)
+#[tokio::test]
+async fn switching_transaction_type_matches_a_fresh_checklist() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    let tx = create_tx(
+        &app,
+        &crew.broker,
+        "1 Switch Way",
+        "transaction_type=rental_lease&sales_type=lease_landlord&special_sales_condition=none",
+    )
+    .await;
+    let key = crate::db::record_key(&tx);
+
+    let shapes = [
+        "transaction_type=referral&sales_type=listing_and_purchase&special_sales_condition=none",
+        "transaction_type=commercial_lease&sales_type=listing&special_sales_condition=none",
+        "transaction_type=residential&sales_type=listing&special_sales_condition=short_sale",
+        "transaction_type=residential&sales_type=purchase&special_sales_condition=reo",
+        "transaction_type=rental_lease&sales_type=lease_tenant&special_sales_condition=none",
+    ];
+    for (i, shape) in shapes.iter().enumerate() {
+        let (status, _) = authed_post(
+            &app,
+            &crew.broker,
+            &format!("/app/transactions/{key}/edit"),
+            &format!("property_address=1+Switch+Way&status=active&{shape}"),
+        )
+        .await;
+        assert!(status.is_redirection(), "edit to {shape} got {status}");
+
+        let fresh = create_tx(&app, &crew.broker, &format!("Fresh {i}"), shape).await;
+        assert_eq!(
+            checklist_shape(&app, &tx).await,
+            checklist_shape(&app, &fresh).await,
+            "after switching to {shape} the checklist should match a fresh one"
+        );
+    }
+}
+
+/// A Referral is always sales type Referral, and lease types use the
+/// lease sales types, whatever the dropdown said.
+#[tokio::test]
+async fn sales_type_follows_the_transaction_type() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    let tx = create_tx(
+        &app,
+        &crew.broker,
+        "2 Label Way",
+        "transaction_type=commercial_lease&sales_type=listing&special_sales_condition=none",
+    )
+    .await;
+    let row: Option<crate::models::Transaction> = app.state.db.select(tx.clone()).await.unwrap();
+    assert_eq!(row.unwrap().sales_type, "lease_landlord");
+
+    let key = crate::db::record_key(&tx);
+    authed_post(
+        &app,
+        &crew.broker,
+        &format!("/app/transactions/{key}/edit"),
+        "property_address=2+Label+Way&status=active&transaction_type=referral&sales_type=listing_and_purchase&special_sales_condition=none",
+    )
+    .await;
+    let row: Option<crate::models::Transaction> = app.state.db.select(tx).await.unwrap();
+    let row = row.unwrap();
+    assert_eq!(row.transaction_type, "referral");
+    assert_eq!(row.sales_type, "referral");
+}
+
+/// Agents can't change type / sales type after creation; brokers and
+/// compliance officers can. Special Sales Condition stays editable for
+/// everyone, even after an item has been reviewed.
+#[tokio::test]
+async fn type_locks_for_agents_condition_stays_open() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    let tx = create_tx(
+        &app,
+        &crew.agent,
+        "3 Lock Way",
+        "transaction_type=residential&sales_type=listing&special_sales_condition=short_sale",
+    )
+    .await;
+    let key = crate::db::record_key(&tx);
+    let edit = format!("/app/transactions/{key}/edit");
+
+    let (_, page) = authed_get(&app, &crew.agent, &edit).await;
+    assert!(page.contains(r#"<select name="transaction_type" disabled>"#));
+    assert!(page.contains(r#"<select name="special_sales_condition">"#));
+
+    let (status, _) = authed_post(
+        &app,
+        &crew.agent,
+        &edit,
+        "property_address=3+Lock+Way&status=active&transaction_type=commercial&sales_type=listing&special_sales_condition=short_sale",
+    )
+    .await;
+    assert!(
+        !status.is_redirection(),
+        "agent type change must be refused"
+    );
+    let row: Option<crate::models::Transaction> = app.state.db.select(tx.clone()).await.unwrap();
+    assert_eq!(row.unwrap().transaction_type, "residential");
+
+    // Short Sale turns into an REO: the agent can switch it, and the
+    // checklist swaps SSLA for REOL.
+    let (status, _) = authed_post(
+        &app,
+        &crew.agent,
+        &edit,
+        "property_address=3+Lock+Way&status=active&special_sales_condition=reo",
+    )
+    .await;
+    assert!(status.is_redirection(), "condition change got {status}");
+    let codes: Vec<Option<String>> = checklist_shape(&app, &tx)
+        .await
+        .into_iter()
+        .map(|r| r.form_code)
+        .collect();
+    assert!(codes.contains(&Some("REOL".into())));
+    assert!(!codes.contains(&Some("SSLA".into())));
+
+    // A compliance officer can still fix the type.
+    let (status, _) = authed_post(
+        &app,
+        &crew.co,
+        &edit,
+        "property_address=3+Lock+Way&status=active&transaction_type=commercial&sales_type=listing&special_sales_condition=reo",
+    )
+    .await;
+    assert!(status.is_redirection(), "CO type change got {status}");
+    let row: Option<crate::models::Transaction> = app.state.db.select(tx.clone()).await.unwrap();
+    assert_eq!(row.unwrap().transaction_type, "commercial");
+
+    // Once an item is reviewed, the condition is still editable.
+    app.state
+        .db
+        .query("UPDATE (SELECT VALUE id FROM $t->has_item->checklist_item LIMIT 1) SET approval_status = 'denied'")
+        .bind(("t", tx.clone()))
+        .await
+        .unwrap();
+    let (status, _) = authed_post(
+        &app,
+        &crew.agent,
+        &edit,
+        "property_address=3+Lock+Way&status=active&special_sales_condition=probate",
+    )
+    .await;
+    assert!(
+        status.is_redirection(),
+        "condition after review got {status}"
+    );
+}
+
+/// "Add an item" puts the form at the bottom of its own category, and
+/// the less common contracts join the transaction's contract section.
+#[tokio::test]
+async fn added_items_land_at_the_bottom_of_their_category() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    let tx = create_tx(
+        &app,
+        &crew.agent,
+        "4 Add Way",
+        "transaction_type=residential&sales_type=listing&special_sales_condition=none",
+    )
+    .await;
+    let key = crate::db::record_key(&tx);
+    let add = format!("/app/transactions/{key}/checklist");
+    let seeded = checklist_shape(&app, &tx).await;
+
+    for code in ["RLAN", "PRBS-B"] {
+        let (status, body) =
+            authed_post(&app, &crew.agent, &add, &format!("form_code={code}")).await;
+        assert!(status.is_redirection(), "add {code}: {status} {body}");
+    }
+    let (status, _) = authed_post(&app, &crew.agent, &add, "title=Side+letter").await;
+    assert!(status.is_redirection());
+
+    let rows = checklist_shape(&app, &tx).await;
+    let find = |code: Option<&str>| {
+        rows.iter()
+            .find(|r| r.form_code.as_deref() == code)
+            .cloned()
+            .unwrap_or_else(|| panic!("{code:?} missing"))
+    };
+    let rla = find(Some("RLA"));
+    let rlan = find(Some("RLAN"));
+    assert_eq!(
+        rlan.group_name, rla.group_name,
+        "RLAN joins the listing contract section"
+    );
+
+    for added in [find(Some("PRBS-B")), find(None)] {
+        let max_in_group = seeded
+            .iter()
+            .filter(|r| r.group_name == added.group_name)
+            .map(|r| r.position)
+            .max()
+            .unwrap_or(-1);
+        assert!(
+            added.position > max_in_group,
+            "{:?} should sort last in {}",
+            added.form_code,
+            added.group_name
+        );
+    }
+    assert!(rlan.position > rla.position);
+}
+
+async fn first_required_item(app: &TestApp, tx: &RecordId) -> RecordId {
+    let mut q = app
+        .state
+        .db
+        .query("SELECT VALUE id FROM $t->has_item->checklist_item WHERE required = true LIMIT 1")
+        .bind(("t", tx.clone()))
+        .await
+        .unwrap();
+    let ids: Vec<RecordId> = q.take(0).unwrap();
+    ids.into_iter().next().expect("a required item")
+}
+
+/// Brokers and compliance officers can bypass an empty placeholder; it
+/// counts toward 100%. Agents can't, an item with a document can't be
+/// bypassed, and Undo puts it back.
+#[tokio::test]
+async fn reviewers_can_bypass_empty_placeholders() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    let tx = create_tx(
+        &app,
+        &crew.agent,
+        "5 Bypass Way",
+        "transaction_type=referral&sales_type=referral&special_sales_condition=none",
+    )
+    .await;
+    let key = crate::db::record_key(&tx);
+    let item = first_required_item(&app, &tx).await;
+    let item_key = crate::db::record_key(&item);
+
+    let (_, page) = authed_get(&app, &crew.co, &format!("/app/transactions/{key}")).await;
+    assert!(page.contains(&format!("/app/checklist/{item_key}/bypass")));
+    let (_, page) = authed_get(&app, &crew.agent, &format!("/app/transactions/{key}")).await;
+    assert!(!page.contains("/bypass\""), "agents get no Bypass button");
+
+    let (status, _) = authed_post(
+        &app,
+        &crew.agent,
+        &format!("/app/checklist/{item_key}/bypass"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = authed_post(
+        &app,
+        &crew.co,
+        &format!("/app/checklist/{item_key}/bypass"),
+        "",
+    )
+    .await;
+    assert!(status.is_redirection(), "CO bypass got {status}");
+    let (_, page) = authed_get(&app, &crew.broker, &format!("/app/transactions/{key}")).await;
+    assert!(
+        page.contains("1/1 required"),
+        "bypassed item counts as complete"
+    );
+    assert!(page.contains("Bypassed by co@a"));
+
+    let (status, _) = authed_post(
+        &app,
+        &crew.broker,
+        &format!("/app/checklist/{item_key}/unbypass"),
+        "",
+    )
+    .await;
+    assert!(status.is_redirection());
+    let (_, page) = authed_get(&app, &crew.broker, &format!("/app/transactions/{key}")).await;
+    assert!(page.contains("0/1 required"));
+
+    seed_doc_on_item(&app.state, &item).await;
+    let (status, _) = authed_post(
+        &app,
+        &crew.broker,
+        &format!("/app/checklist/{item_key}/bypass"),
+        "",
+    )
+    .await;
+    assert!(
+        !status.is_redirection(),
+        "an item with a document can't be bypassed"
+    );
+}
+
+/// Deleting uploads removes the "Uploaded vN — replaces..." notes they
+/// produced, and leaves people's own comments alone.
+#[tokio::test]
+async fn deleting_versions_removes_their_upload_notes() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    let tx = create_tx(
+        &app,
+        &crew.agent,
+        "6 Notes Way",
+        "transaction_type=referral&sales_type=referral&special_sales_condition=none",
+    )
+    .await;
+    let item = first_required_item(&app, &tx).await;
+
+    #[derive(serde::Serialize, SurrealValue)]
+    struct NewDoc {
+        filename: String,
+        form_code: String,
+        content_type: String,
+        storage_key: String,
+        size_bytes: i64,
+        version: i64,
+    }
+    let mut docs = Vec::new();
+    for v in 1..=3 {
+        let d: Option<crate::models::Document> = app
+            .state
+            .db
+            .create("document")
+            .content(NewDoc {
+                filename: "AD1.pdf".into(),
+                form_code: "RFA".into(),
+                content_type: "application/pdf".into(),
+                storage_key: format!("k{v}"),
+                size_bytes: 1,
+                version: v,
+            })
+            .await
+            .unwrap();
+        let id = d.unwrap().id;
+        app.state
+            .db
+            .query("RELATE $t->has_document->$d; RELATE $d->for_item->$i;")
+            .bind(("t", tx.clone()))
+            .bind(("d", id.clone()))
+            .bind(("i", item.clone()))
+            .await
+            .unwrap();
+        if v > 1 {
+            let prev: &RecordId = &docs[v as usize - 2];
+            let _: Option<crate::models::Comment> = app
+                .state
+                .db
+                .create("comment")
+                .content(crate::models::NewComment {
+                    body: format!("Uploaded v{v} — replaces v{} of AD1.pdf.", v - 1),
+                    target: item.clone(),
+                    author: crew.agent.clone(),
+                    references_document: Some(prev.clone()),
+                })
+                .await
+                .unwrap();
+        }
+        docs.push(id);
+    }
+    let _: Option<crate::models::Comment> = app
+        .state
+        .db
+        .create("comment")
+        .content(crate::models::NewComment {
+            body: "Seller signed late, see v2".into(),
+            target: item.clone(),
+            author: crew.agent.clone(),
+            references_document: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(comment_count_on(&app.state, &item).await, 3);
+
+    // Delete v3, then v1, then v2: the screenshot's order of operations.
+    for idx in [2usize, 0, 1] {
+        let key = crate::db::record_key(&docs[idx]);
+        let (status, body) = authed_post(
+            &app,
+            &crew.agent,
+            &format!("/app/documents/{key}/delete"),
+            "",
+        )
+        .await;
+        assert!(status.is_redirection(), "delete: {status} {body}");
+    }
+    let mut q = app
+        .state
+        .db
+        .query("SELECT VALUE body FROM comment WHERE target = $i")
+        .bind(("i", item.clone()))
+        .await
+        .unwrap();
+    let left: Vec<String> = q.take(0).unwrap();
+    assert_eq!(left, vec!["Seller signed late, see v2".to_string()]);
+}
+
+/// Team and the brokerage audit log are broker-only.
+#[tokio::test]
+async fn team_and_audit_pages_are_broker_only() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    for uri in ["/app/team", "/app/team/audit"] {
+        for who in [&crew.co, &crew.agent] {
+            let (status, _) = authed_get(&app, who, uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        }
+        let (status, _) = authed_get(&app, &crew.broker, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri} for broker");
+    }
+    let (_, page) = authed_get(&app, &crew.co, "/app").await;
+    assert!(
+        !page.contains(r#"href="/app/team/audit""#),
+        "no Audit tab for CO"
+    );
+}
+
+/// FRR-PA (withdrawn by CAR) leaves the picker on databases that already
+/// had it, without touching checklist items that carry it.
+#[tokio::test]
+async fn withdrawn_frr_pa_leaves_the_picker() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    // Simulate a pre-existing database: the form row was backfilled
+    // before the library dropped it, and the retirement hasn't run.
+    let set = crate::db::forms::california_set_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .db
+        .query(
+            "LET $g = (SELECT VALUE id FROM $s->has_group->form_group LIMIT 1)[0];
+             LET $f = (CREATE ONLY form SET code = 'FRR-PA', name = 'Federal Reporting Requirement Purchase Addendum',
+                       description = '', includes = '', form_order = 1, required = false, allows_multiple = false,
+                       applies_types = [], applies_sides = [], applies_conditions = [], is_active = true).id;
+             RELATE $g->has_form->$f;
+             DELETE seed_meta WHERE key = 'retired_forms_version';",
+        )
+        .bind(("s", set))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let tx = create_tx(
+        &app,
+        &crew.agent,
+        "7 Retire Way",
+        "transaction_type=residential&sales_type=purchase&special_sales_condition=none",
+    )
+    .await;
+    let key = crate::db::record_key(&tx);
+    let (_, page) = authed_get(&app, &crew.agent, &format!("/app/transactions/{key}")).await;
+    assert!(page.contains(r#"<option value="FRR-PA">"#), "precondition");
+
+    crate::db::seed_forms(&app.state.db)
+        .await
+        .expect("reboot seed");
+    let (_, page) = authed_get(&app, &crew.agent, &format!("/app/transactions/{key}")).await;
+    assert!(!page.contains(r#"<option value="FRR-PA">"#));
+    let includes: Vec<&str> = page
+        .lines()
+        .filter(|l| l.contains("form-includes"))
+        .collect();
+    assert!(
+        includes
+            .iter()
+            .any(|l| l.contains("Includes AD, FHDA, BHIA, WFA ") && l.contains(" BIA<")),
+        "new RPA bundle: {includes:?}"
+    );
+}
+
+/// The one-time boot repair moves items added under the old numbering
+/// (position = item count, which sorted them to the top) to the bottom
+/// of their category, without touching the seeded rows, and only once.
+#[tokio::test]
+async fn boot_repair_moves_legacy_added_items_to_the_bottom() {
+    let app = make_app().await;
+    let crew = seeded_crew(&app).await;
+    let tx = create_tx(
+        &app,
+        &crew.agent,
+        "8 Legacy Way",
+        "transaction_type=residential&sales_type=listing&special_sales_condition=none",
+    )
+    .await;
+    let seeded_before = checklist_shape(&app, &tx).await;
+    let count = seeded_before.len() as i64;
+
+    // Recreate what the old "Add an item" stored: a library form and a
+    // custom item, each at position = number of items at the time.
+    for (title, code, pos) in [
+        ("Buyer advisory", Some("PRBS-B"), count),
+        ("Side letter", None, count + 1),
+    ] {
+        app.state
+            .db
+            .query(
+                "LET $c = (CREATE ONLY checklist_item SET title = $title, form_code = $code,
+                           group_name = 'Additional Disclosures', group_order = 4,
+                           position = $pos, required = false).id;
+                 RELATE $t->has_item->$c;",
+            )
+            .bind(("title", title.to_string()))
+            .bind(("code", code.map(str::to_string)))
+            .bind(("pos", pos))
+            .bind(("t", tx.clone()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        // Distinct seconds so "order added" is unambiguous.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    }
+
+    crate::db::reposition_added_items(&app.state.db)
+        .await
+        .expect("repair");
+
+    let after = checklist_shape(&app, &tx).await;
+    let seeded_max = seeded_before.iter().map(|r| r.position).max().unwrap();
+    let pos_of = |code: Option<&str>| {
+        after
+            .iter()
+            .find(|r| r.form_code.as_deref() == code)
+            .unwrap()
+            .position
+    };
+    assert_eq!(pos_of(Some("PRBS-B")), seeded_max + 1);
+    assert_eq!(pos_of(None), seeded_max + 2);
+    for row in &seeded_before {
+        assert!(after.contains(row), "seeded row changed: {row:?}");
+    }
+
+    // Gated: a second run doesn't touch anything, even new legacy rows.
+    app.state
+        .db
+        .query("UPDATE checklist_item SET position = 1 WHERE form_code = 'PRBS-B'")
+        .await
+        .unwrap();
+    crate::db::reposition_added_items(&app.state.db)
+        .await
+        .expect("second run");
+    assert_eq!(
+        checklist_shape(&app, &tx)
+            .await
+            .iter()
+            .find(|r| r.form_code.as_deref() == Some("PRBS-B"))
+            .unwrap()
+            .position,
+        1
+    );
+}

@@ -311,15 +311,21 @@ async fn link_document(
         // comment from the popover stays in the thread as history.
         // No-op for items that aren't in the denied state — the WHERE
         // clause makes this safe for every upload path.
+        // Same idea for a bypassed item: a document has turned up after
+        // all, so it goes back to normal review instead of staying
+        // counted as complete without anyone looking at the file.
         state
             .db
             .query(
                 "UPDATE $i SET approval_status = 'pending', \
                  reviewed_at = NONE, reviewed_by = NONE \
-                 WHERE approval_status = 'denied'",
+                 WHERE approval_status = 'denied'; \
+                 UPDATE $i SET bypassed_at = NONE, bypassed_by = NONE \
+                 WHERE bypassed_at != NONE;",
             )
             .bind(("i", item_ref))
-            .await?;
+            .await?
+            .check()?;
     }
 
     if let Some(prev) = previous {
@@ -652,7 +658,7 @@ async fn all_items_approved(state: &AppState, tx_id: &RecordId) -> Result<bool, 
         .query(
             "SELECT
                 count() AS total,
-                count(approval_status = 'approved') AS approved
+                count(approval_status = 'approved' OR bypassed_at != NONE) AS approved
              FROM $t->has_item->checklist_item
              GROUP ALL",
         )
@@ -773,6 +779,36 @@ pub async fn delete(
             "Documents are locked once a coordinator has approved any checklist item. Have them deny the affected item to reopen the transaction for edits.",
         ));
     }
+
+    // Remove the upload notes this file produced on its checklist item,
+    // which would otherwise outlive it ("Uploaded v2 — replaces v1 of
+    // AD1.pdf." lingering under an empty placeholder):
+    //   - its own note, posted when it replaced the previous version.
+    //     Versions chain by same filename, so the body is reconstructible
+    //     even if the previous version is already gone;
+    //   - notes from later versions that replaced it, which point at it
+    //     through `references_document`.
+    // Scoped to the items this document is filed under, and to the
+    // system's wording, so people's own comments are never touched.
+    // Runs before the `for_item` edges go, since it scopes by them.
+    let own_note = format!(
+        "Uploaded v{} — replaces v{} of {}.",
+        doc.version,
+        doc.version - 1,
+        doc.filename,
+    );
+    state
+        .db
+        .query(
+            "DELETE comment \
+             WHERE target IN (SELECT VALUE out FROM for_item WHERE in = $d) \
+               AND (body = $own \
+                    OR (references_document = $d AND string::starts_with(body, 'Uploaded v')))",
+        )
+        .bind(("d", doc_ref.clone()))
+        .bind(("own", own_note))
+        .await?
+        .check()?;
 
     // Drop edges first so the doc record can't be left dangling under a
     // half-completed delete. SurrealDB's `DELETE` on a record cleans up

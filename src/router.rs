@@ -84,6 +84,8 @@ pub fn build(state: AppState) -> Router {
         .route("/app/transactions/{id}/checklist", post(checklists::create))
         .route("/app/checklist/{id}/approve", post(checklists::approve))
         .route("/app/checklist/{id}/deny", post(checklists::deny))
+        .route("/app/checklist/{id}/bypass", post(checklists::bypass))
+        .route("/app/checklist/{id}/unbypass", post(checklists::unbypass))
         .route(
             "/app/checklist/{id}/comments",
             post(comments::create_on_item),

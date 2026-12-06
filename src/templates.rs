@@ -584,11 +584,12 @@ pub struct TransactionEditPage<'a> {
     pub types: Vec<TransactionType>,
     pub conditions: Vec<SpecialSalesCondition>,
     pub sales_types: Vec<SalesType>,
-    /// True when at least one checklist item has been approved or denied.
-    /// The three "special conditions" selects render as `disabled` in
-    /// this state — the backend still enforces it, this is just the UX
-    /// signal so legit users see why they can't change those fields.
-    pub dropdowns_locked: bool,
+    /// Why Transaction Type + Sales Type can't be changed right now
+    /// (agent role, or an item already reviewed), or `None` when they
+    /// can. Those two selects render `disabled` with this message; the
+    /// backend enforces the same rule. Special Sales Condition is never
+    /// locked.
+    pub type_lock: Option<&'static str>,
     pub error: Option<&'a str>,
 }
 
@@ -685,11 +686,11 @@ pub struct ChecklistGroup {
 impl ChecklistGroup {
     pub fn build(name: String, order: i64, items: Vec<ChecklistRow>, role: Role) -> Self {
         let total = items.len();
-        let completed = items.iter().filter(|r| r.item.is_approved()).count();
+        let completed = items.iter().filter(|r| r.item.is_complete()).count();
         let required_total = items.iter().filter(|r| r.item.required).count();
         let required_completed = items
             .iter()
-            .filter(|r| r.item.required && r.item.is_approved())
+            .filter(|r| r.item.required && r.item.is_complete())
             .count();
         let percent = if total == 0 {
             0
@@ -802,11 +803,13 @@ impl CompliancePanel {
     /// the "fix-it-myself" phase. Backend enforces the same gate in
     /// [`controllers::documents::delete`].
     pub fn has_any_approval(&self) -> bool {
-        self.completed > 0
+        self.groups
+            .iter()
+            .any(|g| g.items.iter().any(|r| r.item.is_approved()))
     }
 
-    /// Every item on the transaction has been approved → the file set is
-    /// frozen. Backend enforces this in [`controllers::documents::upload`];
+    /// Every item on the transaction is approved or bypassed → the file
+    /// set is frozen. Backend enforces this in [`controllers::documents::upload`];
     /// the template uses it to suppress upload UI.
     pub fn is_locked(&self) -> bool {
         self.total > 0 && self.total == self.completed
