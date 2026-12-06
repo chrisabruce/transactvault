@@ -42,6 +42,22 @@
         </p>
     {% when None %}{% endmatch %}
 
+    {% match last_failure %}{% when Some with (failure) %}
+        <section class="alert error" role="alert">
+            <p><strong>The last backup attempt failed</strong> ({{ failure.0 }}){% if overdue %}, and no backup has succeeded recently{% endif %}.</p>
+            <p><code>{{ failure.1 }}</code></p>
+            <p>Automatic backups keep retrying every 10 minutes. This notice clears after the next successful backup.</p>
+        </section>
+    {% when None %}
+        {% if overdue %}
+            <p class="alert error" role="alert">
+                <strong>Backups are overdue.</strong> Automatic backups are on, but none has
+                succeeded in more than twice the interval and no error was recorded. The app
+                may need a restart; then try "Back up now".
+            </p>
+        {% endif %}
+    {% endmatch %}
+
     <section class="panel ops-panel">
         <header class="ops-panel-head">
             <h2>Schedule</h2>

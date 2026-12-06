@@ -8174,3 +8174,73 @@ async fn boot_repair_moves_legacy_added_items_to_the_bottom() {
         1
     );
 }
+
+/// A failed backup is recorded and shown on Admin → Backups (with the
+/// cause), alerts are throttled, and the next success clears it all.
+#[tokio::test]
+async fn backup_failures_are_shown_and_cleared_by_the_next_success() {
+    let app = make_app().await;
+    let b = seed_brokerage(&app.state, "HQ").await;
+    let admin = seed_user(&app.state, "admin@test").await;
+    join(&app.state, &admin, &b, "broker").await;
+    authed_post(
+        &app,
+        &admin,
+        "/admin/backups/settings",
+        "enabled=on&every_hours=24&keep_days=30",
+    )
+    .await;
+
+    crate::backup::record_failure(
+        &app.state,
+        "uploading backup to storage: 403 QuotaExceeded",
+        true,
+    )
+    .await;
+    let s = crate::backup::load_settings(&app.state).await;
+    assert!(s.backup_alerted_at.is_some(), "first failure alerts");
+    assert!(
+        s.is_overdue(chrono::Utc::now()),
+        "never succeeded + failure = overdue"
+    );
+    let (_, body) = authed_get(&app, &admin, "/admin/backups").await;
+    assert!(body.contains("The last backup attempt failed"));
+    assert!(body.contains("403 QuotaExceeded"));
+
+    // A second failure inside the window doesn't re-alert.
+    let first_alert = s.backup_alerted_at;
+    crate::backup::record_failure(&app.state, "still broken", true).await;
+    let s = crate::backup::load_settings(&app.state).await;
+    assert_eq!(s.backup_alerted_at, first_alert);
+    assert_eq!(s.backup_last_error.as_deref(), Some("still broken"));
+
+    // What run_backup does once the dump is stored (the test app has
+    // no object storage to upload to).
+    crate::backup::record_success(&app.state)
+        .await
+        .expect("record success");
+    let s = crate::backup::load_settings(&app.state).await;
+    assert!(s.backup_last_error.is_none() && s.backup_alerted_at.is_none());
+    assert!(!s.is_overdue(chrono::Utc::now()));
+    let (_, body) = authed_get(&app, &admin, "/admin/backups").await;
+    assert!(!body.contains("The last backup attempt failed"));
+    assert!(!body.contains("Backups are overdue"));
+}
+
+/// Overdue = automatic backups on and the last success older than twice
+/// the interval.
+#[test]
+fn backup_overdue_rule() {
+    let now = chrono::Utc::now();
+    let mut s = crate::backup::BackupSettings {
+        backup_enabled: true,
+        backup_every_hours: 24,
+        backup_last_run_at: Some(now - chrono::Duration::hours(47)),
+        ..Default::default()
+    };
+    assert!(!s.is_overdue(now));
+    s.backup_last_run_at = Some(now - chrono::Duration::hours(49));
+    assert!(s.is_overdue(now));
+    s.backup_enabled = false;
+    assert!(!s.is_overdue(now));
+}

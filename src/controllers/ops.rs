@@ -652,6 +652,14 @@ pub async fn backups_page(
         last_run: settings
             .backup_last_run_at
             .map(|t| t.format("%b %-d, %Y at %H:%M UTC").to_string()),
+        overdue: settings.is_overdue(chrono::Utc::now()),
+        last_failure: match (&settings.backup_last_error, settings.backup_last_error_at) {
+            (Some(cause), Some(at)) => Some((
+                at.format("%b %-d, %Y at %H:%M UTC").to_string(),
+                cause.clone(),
+            )),
+            _ => None,
+        },
         backups: views,
         maintenance_on: state.ops.maintenance_on(),
         flash: flash_message(q.flash.as_deref()),
@@ -741,12 +749,16 @@ pub async fn backups_run_now(
             Ok(Redirect::to("/admin/backups?flash=backup_done").into_response())
         }
         Err(e) => {
-            tracing::error!(error = %e, "manual backup failed");
-            Ok(Redirect::to(&format!(
-                "/admin/backups?error={}",
-                urlencode(&e.to_string())
-            ))
-            .into_response())
+            // The whole cause chain: `to_string()` alone is just the
+            // outermost context ("uploading backup to storage") with
+            // nothing about why.
+            let cause = crate::backup::describe(&e);
+            tracing::error!(error = %cause, "manual backup failed");
+            crate::backup::record_failure(&state, &cause, false).await;
+            Ok(
+                Redirect::to(&format!("/admin/backups?error={}", urlencode(&cause)))
+                    .into_response(),
+            )
         }
     }
 }

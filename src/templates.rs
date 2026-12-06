@@ -1079,6 +1079,10 @@ pub struct AdminBackupsPage<'a> {
     pub every_hours: i64,
     pub keep_days: i64,
     pub last_run: Option<String>,
+    /// Automatic backups are on but the last success is too old.
+    pub overdue: bool,
+    /// (when, cause) of the latest failed attempt, until one succeeds.
+    pub last_failure: Option<(String, String)>,
     pub backups: Vec<crate::controllers::ops::BackupView>,
     /// Restore refuses to run unless the maintenance gate is already on;
     /// the page uses this to explain why the button is inert.

@@ -138,6 +138,28 @@ pub struct BackupSettings {
     pub backup_keep_days: i64,
     #[serde(default)]
     pub backup_last_run_at: Option<DateTime<Utc>>,
+    /// Cause of the most recent failed attempt; cleared on success.
+    #[serde(default)]
+    pub backup_last_error: Option<String>,
+    #[serde(default)]
+    pub backup_last_error_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub backup_alerted_at: Option<DateTime<Utc>>,
+}
+
+impl BackupSettings {
+    /// Automatic backups are on but none has succeeded within twice the
+    /// interval (or ever, once a failure has been seen).
+    pub fn is_overdue(&self, now: DateTime<Utc>) -> bool {
+        if !self.backup_enabled {
+            return false;
+        }
+        let every = ChronoDuration::hours(self.backup_every_hours.max(1));
+        match self.backup_last_run_at {
+            Some(last) => now - last > every * 2,
+            None => self.backup_last_error_at.is_some(),
+        }
+    }
 }
 
 fn default_every_hours() -> i64 {
@@ -154,6 +176,9 @@ impl Default for BackupSettings {
             backup_every_hours: default_every_hours(),
             backup_keep_days: default_keep_days(),
             backup_last_run_at: None,
+            backup_last_error: None,
+            backup_last_error_at: None,
+            backup_alerted_at: None,
         }
     }
 }
@@ -236,12 +261,7 @@ pub async fn run_backup(state: &AppState, kind: &str) -> anyhow::Result<Backup> 
         .context("cataloging backup")?;
     let created = created.ok_or_else(|| anyhow::anyhow!("backup row create returned nothing"))?;
 
-    state
-        .db
-        .query("UPSERT $id SET backup_last_run_at = time::now()")
-        .bind(("id", RecordId::new("system_setting", "main")))
-        .await
-        .context("recording backup timestamp")?;
+    record_success(state).await?;
 
     tracing::info!(
         %filename,
@@ -256,6 +276,22 @@ pub async fn run_backup(state: &AppState, kind: &str) -> anyhow::Result<Backup> 
     }
 
     Ok(created)
+}
+
+/// Stamp a successful backup and clear any recorded failure / alert.
+pub async fn record_success(state: &AppState) -> anyhow::Result<()> {
+    state
+        .db
+        .query(
+            "UPSERT $id SET backup_last_run_at = time::now(), backup_last_error = NONE, \
+             backup_last_error_at = NONE, backup_alerted_at = NONE",
+        )
+        .bind(("id", RecordId::new("system_setting", "main")))
+        .await
+        .context("recording backup timestamp")?
+        .check()
+        .context("recording backup timestamp")?;
+    Ok(())
 }
 
 /// Delete backups older than the configured retention window, storage
@@ -348,6 +384,85 @@ pub async fn restore_backup(state: &AppState, key: &str) -> anyhow::Result<Backu
     Ok(row)
 }
 
+/// Longest one attempt may take before it is abandoned. A hung export
+/// or upload used to block the scheduler loop forever, silently: no
+/// error, no further attempts.
+const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+
+/// Minimum gap between failure emails while backups stay broken.
+const ALERT_EVERY: ChronoDuration = ChronoDuration::hours(24);
+
+/// Remember a failed attempt so Admin → Backups can show it, and (for
+/// scheduled runs) email the ops list: on the first failure, then at
+/// most once a day until a backup succeeds.
+pub async fn record_failure(state: &AppState, cause: &str, alert: bool) {
+    let cause: String = cause.chars().take(2000).collect();
+    let id = RecordId::new("system_setting", "main");
+    if let Err(e) = state
+        .db
+        .query("UPSERT $id SET backup_last_error = $e, backup_last_error_at = time::now()")
+        .bind(("id", id.clone()))
+        .bind(("e", cause.clone()))
+        .await
+        .and_then(|r| r.check())
+    {
+        tracing::error!(error = %e, "could not record backup failure");
+    }
+    if !alert {
+        return;
+    }
+    let settings = load_settings(state).await;
+    let due = settings
+        .backup_alerted_at
+        .is_none_or(|t| Utc::now() - t >= ALERT_EVERY);
+    if !due {
+        return;
+    }
+    let last_ok = settings
+        .backup_last_run_at
+        .map(|t| t.format("%b %-d, %Y at %H:%M UTC").to_string());
+    let admin_url = format!(
+        "{}/admin/backups",
+        state.config.base_url.trim_end_matches('/')
+    );
+    state
+        .mailer
+        .send_backup_failed(
+            &state.config.notify_emails,
+            &cause,
+            last_ok.as_deref(),
+            &admin_url,
+        )
+        .await;
+    let _ = state
+        .db
+        .query("UPSERT $id SET backup_alerted_at = time::now()")
+        .bind(("id", id))
+        .await;
+}
+
+/// One scheduled attempt, isolated: run in its own task so a panic
+/// becomes an error instead of killing the scheduler loop (which then
+/// never runs again until a restart), and bounded by
+/// [`ATTEMPT_TIMEOUT`] so a hang can't stall it either.
+async fn scheduled_attempt(state: &AppState) -> Result<Backup, String> {
+    let task_state = state.clone();
+    let mut handle = tokio::spawn(async move { run_backup(&task_state, "auto").await });
+    match tokio::time::timeout(ATTEMPT_TIMEOUT, &mut handle).await {
+        Ok(Ok(Ok(b))) => Ok(b),
+        Ok(Ok(Err(e))) => Err(describe(&e)),
+        Ok(Err(join)) if join.is_panic() => Err(format!("backup task panicked: {join}")),
+        Ok(Err(join)) => Err(format!("backup task ended unexpectedly: {join}")),
+        Err(_) => {
+            handle.abort();
+            Err(format!(
+                "backup did not finish within {} minutes and was abandoned",
+                ATTEMPT_TIMEOUT.as_secs() / 60
+            ))
+        }
+    }
+}
+
 /// Background scheduler. Wakes every [`TICK`], and runs a backup when
 /// the configured interval has elapsed since the last one.
 ///
@@ -374,9 +489,12 @@ pub fn spawn(state: AppState) {
             if !due {
                 continue;
             }
-            match run_backup(&state, "auto").await {
+            match scheduled_attempt(&state).await {
                 Ok(b) => tracing::info!(filename = %b.filename, "scheduled backup complete"),
-                Err(e) => tracing::error!(error = %describe(&e), "scheduled backup FAILED"),
+                Err(cause) => {
+                    tracing::error!(error = %cause, "scheduled backup FAILED");
+                    record_failure(&state, &cause, true).await;
+                }
             }
         }
     });

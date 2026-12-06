@@ -643,3 +643,9 @@ DEFINE FIELD OVERWRITE backup_enabled        ON system_setting TYPE bool DEFAULT
 DEFINE FIELD OVERWRITE backup_every_hours    ON system_setting TYPE int DEFAULT 24;
 DEFINE FIELD OVERWRITE backup_keep_days      ON system_setting TYPE int DEFAULT 30;
 DEFINE FIELD OVERWRITE backup_last_run_at    ON system_setting TYPE option<datetime>;
+-- Most recent failed attempt (cleared by the next success), and when the
+-- ops list was last emailed about it, so a stuck backup nags daily rather
+-- than every ten minutes.
+DEFINE FIELD OVERWRITE backup_last_error      ON system_setting TYPE option<string>;
+DEFINE FIELD OVERWRITE backup_last_error_at   ON system_setting TYPE option<datetime>;
+DEFINE FIELD OVERWRITE backup_alerted_at      ON system_setting TYPE option<datetime>;

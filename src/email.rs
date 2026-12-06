@@ -625,6 +625,50 @@ impl Mailer {
                 .await;
         }
     }
+
+    /// Tell the ops list that a scheduled database backup failed. Sent on
+    /// the first failure and then at most daily while it stays broken
+    /// (see `backup::record_failure`).
+    pub async fn send_backup_failed(
+        &self,
+        recipients: &[String],
+        cause: &str,
+        last_success: Option<&str>,
+        admin_url: &str,
+    ) {
+        if recipients.is_empty() {
+            return;
+        }
+        let last = last_success.unwrap_or("never");
+        let html = format!(
+            "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;color:#0f172a\">\
+               <p><strong>A scheduled TransactVault database backup failed.</strong></p>\
+               <p>Last successful backup: {last}</p>\
+               <pre style=\"white-space:pre-wrap;background:#f8fafc;padding:12px 16px;\
+                            border-left:3px solid #b91c1c\">{cause}</pre>\
+               <p>It retries every 10 minutes. You'll get this at most once a day until a \
+                  backup succeeds. <a href=\"{admin_url}\">Open Admin, Backups</a></p>\
+             </body></html>",
+            last = html_escape(last),
+            cause = html_escape(cause),
+        );
+        let text = format!(
+            "A scheduled TransactVault database backup failed.\n\n\
+             Last successful backup: {last}\n\n\
+             {cause}\n\n\
+             It retries every 10 minutes. You'll get this at most once a day until a \
+             backup succeeds.\n{admin_url}\n",
+        );
+        for to in recipients {
+            self.send(
+                to,
+                "TransactVault backup FAILED",
+                html.clone(),
+                text.clone(),
+            )
+            .await;
+        }
+    }
 }
 
 #[cfg(test)]
