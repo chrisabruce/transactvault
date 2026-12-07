@@ -88,7 +88,7 @@
 
                         <ul class="checklist" role="list">
                             {% for row in group.items %}
-                                <li class="checklist-item is-{{ row.item.approval_status }}{% if row.item.is_bypassed() %} is-bypassed{% endif %}{% if row.item.required %} is-required{% endif %}{% if row.needs_attention(can_review) %} is-attention{% endif %}"{% if !row.item.is_approved() %} data-upload-url="/app/transactions/{{ transaction_key }}/documents" data-item-id="{{ row.item.url_key() }}" data-form-code="{% match row.code() %}{% when Some with (c) %}{{ c }}{% when None %}MISC{% endmatch %}"{% endif %}>
+                                <li id="item-{{ row.item.url_key() }}" class="checklist-item is-{{ row.item.approval_status }}{% if row.item.is_bypassed() %} is-bypassed{% endif %}{% if row.item.required %} is-required{% endif %}{% if row.needs_attention(can_review) %} is-attention{% endif %}"{% if !row.item.is_approved() %} data-upload-url="/app/transactions/{{ transaction_key }}/documents" data-item-id="{{ row.item.url_key() }}" data-form-code="{% match row.code() %}{% when Some with (c) %}{{ c }}{% when None %}MISC{% endmatch %}"{% endif %}>
                                     <header class="checklist-item-head">
                                         <div class="checklist-item-tags">
                                             {% match row.code() %}{% when Some with (c) %}<strong class="form-code">{{ c }}</strong>{% when None %}{% endmatch %}
@@ -763,5 +763,5 @@
 {% if can_review %}
 <script src="/static/js/deny-flow.js" defer></script>
 {% endif %}
-<script src="/static/js/checklist-state.js" defer></script>
+<script src="/static/js/checklist-state.js?v={{ crate::APP_VERSION }}" defer></script>
 {% endblock %}

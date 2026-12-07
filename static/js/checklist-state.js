@@ -77,12 +77,31 @@
         });
     }
 
+    // "Add an item" (and picking a form that's already on the list)
+    // lands on /app/transactions/<key>#item-<id>. Open that row's
+    // category, whatever was persisted, and bring it into view; CSS
+    // highlights it via :target.
+    function revealTarget() {
+        var id = window.location.hash.slice(1);
+        if (id.indexOf("item-") !== 0) return;
+        var row = document.getElementById(id);
+        if (!row) return;
+        var group = row.closest("details.checklist-group");
+        if (group) group.setAttribute("open", "");
+        row.scrollIntoView({ block: "center" });
+    }
+
+    function init() {
+        restore();
+        revealTarget();
+    }
+
     // Run as early as the DOM is parsed so the user never sees the
     // wrong open state flash before our restore.
     if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", restore);
+        document.addEventListener("DOMContentLoaded", init);
     } else {
-        restore();
+        init();
     }
 
     // Capture every USER toggle. Event delegation handles groups

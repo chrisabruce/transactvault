@@ -82,9 +82,22 @@ impl IntoResponse for AppError {
             }
         };
 
+        // A 404 can be a mistyped marketing URL, so it goes home. Every
+        // other error happens inside the app (a rejected form, a page the
+        // role can't see), and the start page is the wrong place to land:
+        // send them to the dashboard. Signed-out visitors get bounced from
+        // /app to the login page, which is right for them too.
+        let (back_href, back_label) = if status == StatusCode::NOT_FOUND {
+            ("/", "Back to home")
+        } else {
+            ("/app", "Back to dashboard")
+        };
+
         let body = Html(format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{code}</title><link rel=\"stylesheet\" href=\"/static/css/main.css?v={ver}\"></head><body><main class=\"error-page\"><h1>{code}</h1><p>{msg}</p><p><a href=\"/\">Back to home</a></p></main></body></html>",
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{code}</title><link rel=\"stylesheet\" href=\"/static/css/main.css?v={ver}\"></head><body><main class=\"error-page\"><h1>{code}</h1><p>{msg}</p><p><a href=\"{back_href}\">{back_label}</a></p></main></body></html>",
             code = status.as_u16(),
+            back_href = back_href,
+            back_label = back_label,
             msg = html_escape(&message),
             ver = crate::APP_VERSION,
         ));

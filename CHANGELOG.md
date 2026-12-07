@@ -8,6 +8,24 @@ the bottom-right of every page.
 
 ## December 2026
 
+### v0.17.1: Added forms on top, green bypass, no dead-end errors
+
+- **Forms added with "Add an item" now go to the top of their
+  category**, newest first, so the one you just added is right there.
+  The page opens that category and highlights the new item. Forms and
+  custom items already added to existing transactions have moved to the
+  top of their category too.
+
+- **Bypassed items turn green**, like approved ones, with a white
+  "Bypassed" tag so you can still tell an item was cleared by a bypass
+  rather than an approved document.
+
+- **Adding a form that's already on the checklist takes you to it**
+  instead of showing an error page.
+
+- **Error pages link back to your dashboard** instead of the TransactVault
+  home page.
+
 ### v0.17.0: Bypass, cleaner checklists, and the latest CAR bundles
 
 - **Brokers and compliance officers can now bypass a checklist item.**

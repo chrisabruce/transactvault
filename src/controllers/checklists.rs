@@ -42,13 +42,14 @@ pub async fn create(
     let tx_id = RecordId::new("transaction", id.as_str());
     let tx = authorize_transaction(&state, &user, &tx_id).await?;
 
-    // Existing rows: their codes + sections place the new item, and the
-    // highest position puts it at the bottom of its category. Seeded
-    // items sit at their canonical slot (100s, 400s...), so the old
-    // "position = number of items" landed a new form ABOVE its seeded
-    // neighbours instead of under them.
+    // Existing rows: their codes + sections place the new item, and one
+    // below the lowest position puts it at the TOP of its category, where
+    // the person who just added it can reach it (client request, Dec
+    // 2026; v0.17.0 had it at the bottom). Positions only order rows
+    // within a category, so going below zero is fine.
     #[derive(serde::Deserialize, SurrealValue)]
     struct ExistingRow {
+        id: RecordId,
         form_code: Option<String>,
         group_name: String,
         group_order: i64,
@@ -57,7 +58,7 @@ pub async fn create(
     let mut existing_q = state
         .db
         .query(
-            "SELECT form_code, group_name, group_order, position FROM $t->has_item->checklist_item",
+            "SELECT id, form_code, group_name, group_order, position FROM $t->has_item->checklist_item",
         )
         .bind(("t", tx_id.clone()))
         .await?;
@@ -65,8 +66,8 @@ pub async fn create(
     let position = existing
         .iter()
         .map(|r| r.position)
-        .max()
-        .map_or(0, |p| p + 1);
+        .min()
+        .map_or(0, |p| p - 1);
 
     let required = input
         .required
@@ -160,17 +161,15 @@ pub async fn create(
             // on this checklist — so single-instance duplicates must be
             // rejected here. Forms marked `allows_multiple` (addenda,
             // counter offers) are always allowed again.
-            let already_on_checklist = existing.iter().any(|r| {
+            // Picking one that's already there isn't an error worth a
+            // dead-end page: take them straight to the existing row.
+            let already_on_checklist = existing.iter().find(|r| {
                 r.form_code
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case(&canonical_code))
             });
-            if !allows_multiple && already_on_checklist {
-                return Err(AppError::invalid(format!(
-                    "{} is already on this checklist — find it under its \
-                     category above.",
-                    canonical_code.to_ascii_uppercase()
-                )));
+            if let (false, Some(row)) = (allows_multiple, already_on_checklist) {
+                return Ok(Redirect::to(&item_anchor(&id, &row.id)));
             }
 
             NewChecklistItem {
@@ -205,6 +204,7 @@ pub async fn create(
     let item: Option<ChecklistItem> = state.db.create("checklist_item").content(new_item).await?;
     let item = item
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("checklist insert returned nothing")))?;
+    let landing = item_anchor(&id, &item.id);
 
     state
         .db
@@ -219,7 +219,16 @@ pub async fn create(
             user.brokerage_id.clone(),
         ));
 
-    Ok(Redirect::to(&format!("/app/transactions/{id}")))
+    Ok(Redirect::to(&landing))
+}
+
+/// The transaction page scrolled to one checklist row. The page opens
+/// the row's category and highlights it (`checklist-state.js`).
+fn item_anchor(tx_key: &str, item: &RecordId) -> String {
+    format!(
+        "/app/transactions/{tx_key}#item-{}",
+        crate::db::record_key(item)
+    )
 }
 
 pub async fn approve(

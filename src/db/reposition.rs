@@ -1,11 +1,13 @@
-//! One-time repair: move hand-added checklist items to the bottom of
-//! their category.
+//! One-time repair: move hand-added checklist items to the TOP of their
+//! category, newest first.
 //!
-//! Before v0.17.0, "Add an item" gave a new row `position = number of
-//! items on the checklist` (a small number like 40), while seeded rows
-//! sit at their canonical slot (100s for contracts, 400s for Additional
-//! Disclosures...). So every hand-added form, and every custom item,
-//! sorted to the TOP of its category instead of the bottom.
+//! History: before v0.17.0, "Add an item" gave a new row `position =
+//! number of items on the checklist`, so where it landed depended on
+//! the category. v0.17.0 (version 1 of this repair) moved them all to
+//! the bottom. The client then asked for the top instead, for faster
+//! access, which is where "Add an item" now puts new rows (one below
+//! the lowest position). Version 2 moves every existing hand-added row
+//! there too, so old and new files read the same way.
 //!
 //! The repair, per transaction:
 //!
@@ -13,7 +15,7 @@
 //!   / condition resolves to today are **left exactly as they are**.
 //! - Every other row (hand-added forms, custom items, forms kept in
 //!   Additional Disclosures after a type change because they had files)
-//!   is renumbered to follow all of those, in the order it was added.
+//!   is renumbered to sit above all of those, most recently added first.
 //!
 //! Only `position` changes, and only on rows whose value actually
 //! differs. Gated by `seed_meta` so it runs once per database.
@@ -31,7 +33,7 @@ use crate::forms;
 use crate::models::{SalesType, SpecialSalesCondition, TransactionType};
 
 const META_KEY: &str = "reposition_added_items_version";
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 #[derive(Debug, Deserialize, SurrealValue)]
 struct TxRow {
@@ -81,7 +83,7 @@ pub async fn reposition_added_items(db: &Surreal<Any>) -> anyhow::Result<()> {
     tracing::info!(
         transactions,
         rows,
-        "moved hand-added checklist items to the bottom of their category"
+        "moved hand-added checklist items to the top of their category"
     );
     Ok(())
 }
@@ -185,30 +187,32 @@ async fn default_codes(
 }
 
 /// Which rows move, and where to. Default-checklist rows anchor; every
-/// other row is numbered after the highest anchor, oldest first. Ties
-/// within the same second keep their current relative order, so a batch
-/// created together (a seeded checklist) never gets shuffled.
+/// other row is numbered below the lowest anchor, newest at the top,
+/// matching what "Add an item" does going forward (each add takes
+/// `min - 1`). Ties within the same second keep their current relative
+/// order, so a batch created together never gets shuffled.
 fn plan(items: &[ItemRow], default_codes: &[String]) -> Vec<(RecordId, i64)> {
     let is_default = |i: &ItemRow| {
         i.form_code
             .as_deref()
             .is_some_and(|c| default_codes.iter().any(|d| d.eq_ignore_ascii_case(c)))
     };
-    let base = items
+    let floor = items
         .iter()
         .filter(|i| is_default(i))
         .map(|i| i.position)
-        .max()
-        .map_or(0, |p| p + 1);
+        .min()
+        .unwrap_or(0);
 
     let mut extras: Vec<&ItemRow> = items.iter().filter(|i| !is_default(i)).collect();
-    extras.sort_by_key(|i| (i.created_at.timestamp(), i.position));
+    extras.sort_by_key(|i| (std::cmp::Reverse(i.created_at.timestamp()), i.position));
+    let top = floor - extras.len() as i64;
 
     extras
         .into_iter()
         .enumerate()
         .filter_map(|(n, i)| {
-            let target = base + n as i64;
+            let target = top + n as i64;
             (i.position != target).then(|| (i.id.clone(), target))
         })
         .collect()
@@ -228,28 +232,29 @@ mod tests {
     }
 
     #[test]
-    fn hand_added_rows_follow_the_defaults_in_added_order() {
+    fn hand_added_rows_sit_above_the_defaults_newest_first() {
         let defaults = vec!["RLA".to_string(), "AD".to_string()];
+        // Where version 1 of the repair left them: at the bottom.
         let items = vec![
             row("rla", Some("RLA"), 100, 0),
             row("ad", Some("AD"), 199, 0),
-            row("custom", None, 2, 50),         // added second
-            row("prbs", Some("PRBS-B"), 3, 10), // added first
+            row("custom", None, 201, 50),         // added second
+            row("prbs", Some("PRBS-B"), 200, 10), // added first
         ];
         let moves = plan(&items, &defaults);
         assert_eq!(
             moves,
             vec![
-                (RecordId::new("checklist_item", "prbs"), 200),
-                (RecordId::new("checklist_item", "custom"), 201),
+                (RecordId::new("checklist_item", "custom"), 98),
+                (RecordId::new("checklist_item", "prbs"), 99),
             ]
         );
         // Running again on the result is a no-op.
         let after = vec![
             row("rla", Some("RLA"), 100, 0),
             row("ad", Some("AD"), 199, 0),
-            row("custom", None, 201, 50),
-            row("prbs", Some("PRBS-B"), 200, 10),
+            row("custom", None, 98, 50),
+            row("prbs", Some("PRBS-B"), 99, 10),
         ];
         assert!(plan(&after, &defaults).is_empty());
     }

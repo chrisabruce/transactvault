@@ -1835,12 +1835,39 @@ select:disabled {
 .status-pill.status-approved { background: var(--color-success-soft); color: var(--color-success-ink); }
 .status-pill.status-denied   { background: var(--color-danger-soft);  color: var(--color-danger); }
 .status-pill.status-awaiting { background: var(--color-surface-alt); color: var(--color-muted); font-style: italic; }
-.status-pill.status-bypassed { background: var(--color-line-soft); color: var(--color-muted); }
+/* White pill on the green row: cleared like an approval, but visibly
+   cleared by a bypass rather than an approved document. */
+.status-pill.status-bypassed {
+    background: var(--color-surface);
+    color: var(--color-success-ink);
+    border-color: var(--color-success);
+}
 
-/* Bypassed: deliberately not needed on this file. Muted rather than
-   green so it never reads as an approved document. */
-.checklist-item.is-bypassed { background: var(--color-surface-alt); }
-.checklist-item.is-bypassed .title { color: var(--color-muted); }
+/* Bypassed: not needed on this file, counts as complete, so it goes
+   green like an approved row. */
+.checklist-item.is-bypassed {
+    background: var(--color-success-soft);
+    border-color: #bbf7d0;
+}
+.checklist-item.is-bypassed .title { color: var(--color-success-ink); }
+.checklist-item.is-bypassed .badge.required {
+    background: var(--color-success-soft);
+    color: var(--color-success-ink);
+}
+
+/* The row "Add an item" just added (or the existing one it pointed
+   to): a brief ring so the eye finds it. */
+.checklist-item:target {
+    scroll-margin-block: 6rem;
+    animation: item-landed 2.4s ease-out;
+}
+@keyframes item-landed {
+    from { box-shadow: 0 0 0 3px var(--color-warn); }
+    to   { box-shadow: 0 0 0 3px transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .checklist-item:target { animation: none; outline: 2px solid var(--color-warn); }
+}
 .btn.small.bypass {
     background: var(--color-surface);
     color: var(--color-muted);

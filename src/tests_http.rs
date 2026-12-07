@@ -2192,8 +2192,8 @@ async fn transactions_page_wires_live_stream_and_live_search() {
 /// The Add-an-item picker offers the whole CAR catalog — including
 /// forms already on the checklist (the old exclusion read as "form
 /// missing from the list") and the four June-2026 additions. A
-/// duplicate single-instance add is rejected with a friendly 400;
-/// multi-instance forms (ADM) can be added repeatedly.
+/// duplicate single-instance add creates nothing and lands on the
+/// existing row; multi-instance forms (ADM) can be added repeatedly.
 #[tokio::test]
 async fn checklist_add_offers_full_catalog_and_rejects_duplicates() {
     let app = make_app().await;
@@ -2228,19 +2228,24 @@ async fn checklist_add_offers_full_catalog_and_rejects_duplicates() {
         );
     }
 
-    // Second SBSA add is a 400 naming the duplicate.
-    let (status, body) = authed_post(
+    // Second SBSA add creates nothing and lands on the existing row.
+    let loc = authed_post_location(
         &app,
         &broker,
         &format!("/app/transactions/{key}/checklist"),
         "form_code=SBSA",
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        body.contains("SBSA"),
-        "error should name the duplicate code"
-    );
+    assert!(loc.contains("#item-"), "duplicate lands on the row: {loc}");
+    let mut q = app
+        .state
+        .db
+        .query("SELECT VALUE id FROM $t->has_item->checklist_item WHERE form_code = 'SBSA'")
+        .bind(("t", tx.clone()))
+        .await
+        .unwrap();
+    let sbsa: Vec<RecordId> = q.take(0).unwrap();
+    assert_eq!(sbsa.len(), 1, "no second SBSA row");
 
     // ADM allows multiple — two adds, two redirects.
     for _ in 0..2 {
@@ -2873,15 +2878,21 @@ async fn picker_uses_brokerage_catalog_with_custom_overlay_and_hides() {
     assert_eq!(items[0].group_name, "MLS Data Sheets");
 
     // And the duplicate guard works off the DB metadata too.
-    let (status, body) = authed_post(
+    authed_post_location(
         &app,
         &broker,
         &format!("/app/transactions/{key}/checklist"),
         "form_code=RNTD",
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body.contains("RNTD"));
+    let mut q = app
+        .state
+        .db
+        .query("SELECT VALUE id FROM checklist_item WHERE form_code = 'RNTD'")
+        .await
+        .unwrap();
+    let again: Vec<RecordId> = q.take(0).unwrap();
+    assert_eq!(again.len(), 1, "duplicate RNTD not created");
 }
 
 /// The DEV_RESET_ON_BOOT path: `reset_schema` drops every domain table
@@ -7775,10 +7786,41 @@ async fn type_locks_for_agents_condition_stays_open() {
     );
 }
 
-/// "Add an item" puts the form at the bottom of its own category, and
-/// the less common contracts join the transaction's contract section.
+/// POST a form as a signed-in user and return the redirect target.
+async fn authed_post_location(app: &TestApp, user_id: &RecordId, uri: &str, form: &str) -> String {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    let cookie = session_cookie(app, user_id);
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("cookie", cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form.to_string()))
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo::<SocketAddr>(
+        "127.0.0.1:0".parse().expect("loopback addr"),
+    ));
+    let res = app
+        .router
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("router oneshot");
+    assert!(res.status().is_redirection(), "{uri}: {}", res.status());
+    res.headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// "Add an item" puts the form at the TOP of its own category (newest
+/// first), lands on the new row, and the less common contracts join the
+/// transaction's contract section. Picking a form that's already there
+/// lands on the existing row instead of an error page.
 #[tokio::test]
-async fn added_items_land_at_the_bottom_of_their_category() {
+async fn added_items_land_at_the_top_of_their_category() {
     let app = make_app().await;
     let crew = seeded_crew(&app).await;
     let tx = create_tx(
@@ -7792,13 +7834,10 @@ async fn added_items_land_at_the_bottom_of_their_category() {
     let add = format!("/app/transactions/{key}/checklist");
     let seeded = checklist_shape(&app, &tx).await;
 
-    for code in ["RLAN", "PRBS-B"] {
-        let (status, body) =
-            authed_post(&app, &crew.agent, &add, &format!("form_code={code}")).await;
-        assert!(status.is_redirection(), "add {code}: {status} {body}");
+    let mut landed = Vec::new();
+    for form in ["form_code=RLAN", "form_code=PRBS-B", "title=Side+letter"] {
+        landed.push(authed_post_location(&app, &crew.agent, &add, form).await);
     }
-    let (status, _) = authed_post(&app, &crew.agent, &add, "title=Side+letter").await;
-    assert!(status.is_redirection());
 
     let rows = checklist_shape(&app, &tx).await;
     let find = |code: Option<&str>| {
@@ -7814,21 +7853,75 @@ async fn added_items_land_at_the_bottom_of_their_category() {
         "RLAN joins the listing contract section"
     );
 
-    for added in [find(Some("PRBS-B")), find(None)] {
-        let max_in_group = seeded
+    for added in [find(Some("RLAN")), find(Some("PRBS-B")), find(None)] {
+        let min_in_group = seeded
             .iter()
             .filter(|r| r.group_name == added.group_name)
             .map(|r| r.position)
-            .max()
-            .unwrap_or(-1);
+            .min()
+            .unwrap_or(i64::MAX);
         assert!(
-            added.position > max_in_group,
-            "{:?} should sort last in {}",
+            added.position < min_in_group,
+            "{:?} should sort first in {}",
             added.form_code,
             added.group_name
         );
     }
-    assert!(rlan.position > rla.position);
+    // Newest on top.
+    assert!(find(None).position < find(Some("PRBS-B")).position);
+    assert!(find(Some("PRBS-B")).position < rlan.position);
+
+    // Each add lands on its own new row.
+    for l in &landed {
+        assert!(
+            l.starts_with(&format!("/app/transactions/{key}#item-")),
+            "{l}"
+        );
+    }
+    let (_, page) = authed_get(&app, &crew.agent, &format!("/app/transactions/{key}")).await;
+    let rlan_anchor = landed[0].split('#').nth(1).unwrap();
+    assert!(
+        page.contains(&format!("id=\"{rlan_anchor}\"")),
+        "row carries its anchor"
+    );
+
+    // RLA is single-instance and already there: no new row, no 400,
+    // just the existing row.
+    let before = checklist_shape(&app, &tx).await.len();
+    let dup = authed_post_location(&app, &crew.agent, &add, "form_code=RLA").await;
+    assert!(
+        dup.starts_with(&format!("/app/transactions/{key}#item-")),
+        "{dup}"
+    );
+    assert_eq!(checklist_shape(&app, &tx).await.len(), before);
+    let mut q = app
+        .state
+        .db
+        .query("SELECT VALUE id FROM $t->has_item->checklist_item WHERE form_code = 'RLA'")
+        .bind(("t", tx.clone()))
+        .await
+        .unwrap();
+    let rla_ids: Vec<RecordId> = q.take(0).unwrap();
+    assert!(dup.ends_with(&format!("#item-{}", crate::db::record_key(&rla_ids[0]))));
+}
+
+/// In-app errors offer the dashboard, not the marketing start page; a
+/// 404 still goes home.
+#[tokio::test]
+async fn error_pages_link_back_to_the_dashboard() {
+    use axum::response::IntoResponse;
+    let err = crate::error::AppError::invalid("nope").into_response();
+    let body = to_bytes(err.into_body(), 64 * 1024).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("href=\"/app\">Back to dashboard"), "{body}");
+
+    let nf = crate::error::AppError::NotFound.into_response();
+    let body = to_bytes(nf.into_body(), 64 * 1024).await.unwrap();
+    assert!(
+        String::from_utf8(body.to_vec())
+            .unwrap()
+            .contains("Back to home")
+    );
 }
 
 async fn first_required_item(app: &TestApp, tx: &RecordId) -> RecordId {
@@ -8093,11 +8186,12 @@ async fn withdrawn_frr_pa_leaves_the_picker() {
     );
 }
 
-/// The one-time boot repair moves items added under the old numbering
-/// (position = item count, which sorted them to the top) to the bottom
-/// of their category, without touching the seeded rows, and only once.
+/// The one-time boot repair moves hand-added items (whether still at the
+/// pre-v0.17.0 numbering or where v0.17.0 put them) to the top of their
+/// category, newest first, without touching the seeded rows, and only
+/// once.
 #[tokio::test]
-async fn boot_repair_moves_legacy_added_items_to_the_bottom() {
+async fn boot_repair_moves_added_items_to_the_top() {
     let app = make_app().await;
     let crew = seeded_crew(&app).await;
     let tx = create_tx(
@@ -8141,7 +8235,7 @@ async fn boot_repair_moves_legacy_added_items_to_the_bottom() {
         .expect("repair");
 
     let after = checklist_shape(&app, &tx).await;
-    let seeded_max = seeded_before.iter().map(|r| r.position).max().unwrap();
+    let seeded_min = seeded_before.iter().map(|r| r.position).min().unwrap();
     let pos_of = |code: Option<&str>| {
         after
             .iter()
@@ -8149,8 +8243,9 @@ async fn boot_repair_moves_legacy_added_items_to_the_bottom() {
             .unwrap()
             .position
     };
-    assert_eq!(pos_of(Some("PRBS-B")), seeded_max + 1);
-    assert_eq!(pos_of(None), seeded_max + 2);
+    // The custom item was added last, so it's on top.
+    assert_eq!(pos_of(None), seeded_min - 2);
+    assert_eq!(pos_of(Some("PRBS-B")), seeded_min - 1);
     for row in &seeded_before {
         assert!(after.contains(row), "seeded row changed: {row:?}");
     }
@@ -8158,7 +8253,7 @@ async fn boot_repair_moves_legacy_added_items_to_the_bottom() {
     // Gated: a second run doesn't touch anything, even new legacy rows.
     app.state
         .db
-        .query("UPDATE checklist_item SET position = 1 WHERE form_code = 'PRBS-B'")
+        .query("UPDATE checklist_item SET position = 1000 WHERE form_code = 'PRBS-B'")
         .await
         .unwrap();
     crate::db::reposition_added_items(&app.state.db)
@@ -8171,7 +8266,7 @@ async fn boot_repair_moves_legacy_added_items_to_the_bottom() {
             .find(|r| r.form_code.as_deref() == Some("PRBS-B"))
             .unwrap()
             .position,
-        1
+        1000
     );
 }
 
